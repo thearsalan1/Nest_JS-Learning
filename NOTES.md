@@ -50,3 +50,17 @@ CONTROLLERS
 controllers handler incoming HTTP requests(comes firstly here)
 They define routes(eg GET,POST,PUT,DELETE)
 Bridge between client and business logics(services)
+Organise API endpoints clearly and modularity
+Help seprate of concern: routing and business logic
+Make code scalable and maintainable
+Improve code redablity with clean structure
+
+Decorators
+Special function which add metadata to classes or methods
+start with @ symbol (@controller, @get)
+Tell nestjs how to treate the class or method
+used for routing , dependecy injection, validation, etc
+
+HOW TO CREATE CONTROLLER USEING CLI
+command - nest g controller <name>
+It create the contoller and add it to module
