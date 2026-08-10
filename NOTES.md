@@ -6,16 +6,19 @@
 ```bash
 npm install -g @nestjs/cli
 ```
+This installs the `nest` command globally so it's available in any terminal/project.
 
 **Create a new Nest project:**
 ```bash
 nest new my-nest-project
 ```
+Scaffolds a new Nest application with a default folder structure, TypeScript config, and boilerplate `AppModule`/`AppController`/`AppService`.
 
 **Run the app:**
 ```bash
 npm run start
 ```
+Starts the app in normal mode. Use `npm run start:dev` during development — it runs with `--watch`, so the server restarts automatically on file changes.
 
 ---
 
@@ -25,6 +28,7 @@ npm run start
 - NestJS enforces a **consistent, modern architecture** out of the box.
 - Many things that Express lacks natively (DI, module system, decorators, structure) come **built-in** with Nest.
 - Great for **large, scalable applications** — TypeScript-first by design.
+- Under the hood, Nest still uses Express (or optionally Fastify) — it's a framework built *on top of* them, adding structure and conventions.
 
 ---
 
@@ -63,9 +67,9 @@ npm run start
 
 **Create a controller via CLI:**
 ```bash
-nest g controller <name>
+nest g controller product
 ```
-This creates the controller file and automatically registers it in the module.
+`g` is short for `generate`. This creates `product.controller.ts` (and a `.spec.ts` test file) and **automatically registers it** in the nearest module's `controllers` array — you don't have to wire it up by hand.
 
 ### Decorators (quick note)
 - Special functions that add **metadata** to classes or methods.
@@ -98,6 +102,7 @@ This creates the controller file and automatically registers it in the module.
 ```bash
 nest g service product
 ```
+Generates `product.service.ts` and auto-registers it in the module's `providers` array.
 
 ### Example — Service
 ```ts
@@ -107,8 +112,7 @@ import { Injectable } from '@nestjs/common';
 export class ProductService {
   private products = [
     { id: 1, name: 'Mobile', price: 20000 },
-    { id: 2, name: 'Mobile', price: 20000 },
-    { id: 3, name: 'Mobile', price: 20000 },
+    { id: 2, name: 'Laptop', price: 55000 },
   ];
 
   getAllProducts() {
@@ -120,7 +124,7 @@ export class ProductService {
   }
 }
 ```
-> This plays the same role as a "controller" in a plain Express app (i.e., where the actual data logic lives).
+> This plays the same role as the "data logic" part of a plain Express route handler — except it's isolated from routing concerns entirely.
 
 ### Example — Injecting the Service into a Controller
 ```ts
@@ -154,19 +158,18 @@ export class ProductController {
 
 **Generate a module via CLI:**
 ```bash
-nest g module <name>
+nest g module product
 ```
+Creates `product.module.ts` and automatically imports it into `AppModule`.
 
 **Workflow:**
 1. Generate the module.
 2. Generate a service and controller with the same name — they go inside that module.
-3. Register the new module inside the parent module (`app.module.ts`).
+3. Nest auto-registers the controller/service into that module, and the module into `AppModule`.
 
 ---
 
 ## 7. The Restaurant Analogy 🍽️
-
-A simple way to remember the flow:
 
 | Real World | NestJS |
 |---|---|
@@ -221,7 +224,7 @@ import { ProductService } from './product.service';
 
 @Module({
   controllers: [ProductController],
-  providers: [ProductService],   // 👈 DI container registers ProductService here
+  providers: [ProductService],   // DI container registers ProductService here
 })
 export class ProductModule {}
 ```
@@ -232,7 +235,7 @@ Once `ProductService` is listed in `providers`, NestJS will **automatically crea
 // product.controller.ts
 @Controller('product')
 export class ProductController {
-  // 👇 Nest sees ProductService is needed, looks it up in its DI container,
+  // Nest sees ProductService is needed, looks it up in its DI container,
   // and injects the same shared instance automatically.
   constructor(private readonly productService: ProductService) {}
 }
@@ -369,3 +372,394 @@ export class ProductModule {}
 ```
 
 > Notice how DI ties this whole example together: `ProductModule` registers `ProductService` as a provider → `ProductController` asks for it in its constructor → Nest injects it automatically → each REST endpoint (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) just calls the matching service method.
+
+---
+
+## 12. DTOs & Interfaces
+
+### What is a DTO (Data Transfer Object)?
+- An object that carries data **between layers** — e.g. from client → backend.
+- Used to **define the shape** of incoming request data.
+- Ensures only the **required/expected data** is passed → helps with both **security** and **validation**.
+
+### What is an Interface?
+- Defines the **structure** of an object (its properties and types).
+- Helps write **clean, structured, type-safe** code.
+- Used for both:
+  - **Request data** → via **DTOs**
+  - **Response data** → via **Interfaces**
+
+> **Quick distinction:** A DTO shapes data *coming in* (what the client sends you). An interface typically shapes data *going out* or describes your internal data model (what your app actually stores/returns). Both exist purely for type safety — they don't add runtime logic by themselves.
+
+### Example — Putting DTOs & Interfaces together (Customer module)
+
+**Interface (`src/interface/customer.interface.ts`) — describes the stored/returned shape:**
+```ts
+export interface CustomerInterface {
+  id: number;
+  name: string;
+  age: number;
+}
+```
+
+**DTO (`src/dto/create-customer.dto.ts`) — describes the incoming request shape:**
+```ts
+export class CreateCustomerDto {
+  name!: string;
+  age!: number;
+}
+```
+> Notice the DTO has no `id` — the client shouldn't be allowed to set that themselves. The server generates it. This is the "security + validation" benefit in action: only `name` and `age` are accepted from the request body.
+
+**Service (`customer.service.ts`) — uses the interface for storage/return types, and the DTO as input:**
+```ts
+import { Injectable } from '@nestjs/common';
+import { CreateCustomerDto } from '../dto/create-customer.dto';
+import { CustomerInterface } from '../interface/customer.interface';
+
+@Injectable()
+export class CustomerService {
+  private customers: CustomerInterface[] = [
+    { id: 1, name: 'Arsalan', age: 21 },
+  ];
+
+  getAllCustomers(): CustomerInterface[] {
+    return this.customers;
+  }
+
+  addCustomer(createCustomerDto: CreateCustomerDto): CustomerInterface {
+    const newCustomer: CustomerInterface = {
+      id: Date.now(),           // server generates id, not the client
+      ...createCustomerDto,     // spreads only { name, age } from the DTO
+    };
+    this.customers.push(newCustomer);
+    return newCustomer;
+  }
+}
+```
+
+**Controller (`customer.controller.ts`) — `@Body()` types the incoming payload against the DTO:**
+```ts
+import { Body, Controller, Get, Post } from '@nestjs/common';
+import { CustomerService } from './customer.service';
+import { CreateCustomerDto } from '../dto/create-customer.dto';
+
+@Controller('customer')
+export class CustomerController {
+  constructor(private readonly customerService: CustomerService) {}
+
+  @Get()
+  getCustomers() {
+    return this.customerService.getAllCustomers();
+  }
+
+  @Post()
+  createCustomer(@Body() createCustomerDto: CreateCustomerDto) {
+    return this.customerService.addCustomer(createCustomerDto);
+  }
+}
+```
+
+**Module (`customer.module.ts`):**
+```ts
+import { Module } from '@nestjs/common';
+import { CustomerController } from './customer.controller';
+import { CustomerService } from './customer.service';
+
+@Module({
+  controllers: [CustomerController],
+  providers: [CustomerService],
+})
+export class CustomerModule {}
+```
+
+### Flow Recap
+1. Client sends `POST /customer` with `{ name, age }` in the body.
+2. `@Body()` in the controller types/shapes that payload as `CreateCustomerDto`.
+3. Controller passes the DTO straight to `customerService.addCustomer()`.
+4. Service builds a full `CustomerInterface` object (adds `id`) and stores/returns it.
+5. Response sent back to the client matches the `CustomerInterface` shape.
+
+---
+
+## 13. Interview Question — Why doesn't a DTO alone block extra fields?
+
+**Q: If I define a DTO with only `name` and `age`, and the client sends an extra field like `isAdmin: true`, why doesn't Nest reject it automatically?**
+
+**A:** Because TypeScript types (interfaces, classes-as-types, DTOs) only exist at **compile time**. Once the code is compiled to JavaScript and actually runs, all that type information is stripped away — there's no `CreateCustomerDto` "shape check" happening at runtime by default. The incoming JSON body is just a plain object, and Nest will let whatever properties are on it pass straight through unless you explicitly tell it to validate.
+
+To get **real runtime validation**, you need two extra packages:
+
+- **`class-validator`** — lets you attach validation rules to a DTO's properties using decorators (`@IsString()`, `@IsInt()`, `@IsEmail()`, etc.). At runtime, Nest checks the incoming data against these rules and throws a `400 Bad Request` if it fails.
+- **`class-transformer`** — converts (transforms) a plain JavaScript object (the raw JSON body) into an actual **instance of the DTO class**, so that decorators and class methods on it work correctly, and so it can be reliably validated/serialized.
+
+**Install:**
+```bash
+npm install class-validator class-transformer
+```
+
+**Add validation rules to the DTO:**
+```ts
+// create-customer.dto.ts
+import { IsInt, IsString, Min } from 'class-validator';
+
+export class CreateCustomerDto {
+  @IsString()
+  name!: string;
+
+  @IsInt()
+  @Min(0)
+  age!: number;
+}
+```
+
+**Enable validation globally (`main.ts`):**
+```ts
+import { NestFactory } from '@nestjs/core';
+import { ValidationPipe } from '@nestjs/common';
+import { AppModule } from './app.module';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,              // strips any properties NOT defined in the DTO
+      forbidNonWhitelisted: true,   // throws an error instead of silently stripping them
+    }),
+  );
+
+  await app.listen(process.env.PORT ?? 3000);
+}
+bootstrap();
+```
+
+With this in place, sending `{ name: "Arsalan", age: 21, isAdmin: true }` now results in a `400 Bad Request` because `isAdmin` isn't part of the DTO — `whitelist` + `forbidNonWhitelisted` together enforce that only declared fields are allowed.
+
+---
+
+## 14. Pipes
+
+**Definition:** Pipes transform or validate incoming data **before it reaches the route handler**.
+
+- Run right before the data hits the controller method.
+- Can be used for validation, data transformation, or custom business rules.
+- Can be applied at the **parameter**, **method**, **controller**, or **global** level.
+- A custom pipe implements the `PipeTransform` interface, which requires a `transform()` method.
+
+**Generate a custom pipe via CLI:**
+```bash
+nest g pipe common/pipes/uppercase
+```
+Creates `uppercase.pipe.ts` inside `src/common/pipes/`.
+
+### Example — Custom Uppercase Pipe
+
+```ts
+// common/pipes/uppercase.pipe.ts
+import { PipeTransform, Injectable, ArgumentMetadata } from '@nestjs/common';
+
+@Injectable()
+export class UppercasePipe implements PipeTransform {
+  transform(value: any, metadata: ArgumentMetadata) {
+    if (typeof value === 'string') {
+      return value.toUpperCase();
+    }
+    return value;
+  }
+}
+```
+
+**Using it on a single parameter:**
+```ts
+import { Controller, Get, Param } from '@nestjs/common';
+import { UppercasePipe } from 'src/common/pipes/uppercase.pipe';
+
+@Controller('product')
+export class ProductController {
+  @Get(':name')
+  getByName(@Param('name', UppercasePipe) name: string) {
+    return { name }; // always returned in uppercase
+  }
+}
+```
+
+Nest's built-in pipes (`ParseIntPipe`, `ParseBoolPipe`, `ValidationPipe`, etc.) work the same way — they just implement `transform()` for common cases like converting a string route param into a number, or validating a DTO.
+
+---
+
+## 15. Protecting Routes (Guards)
+
+**Definition:** Restricting access to specific API routes so only authorized users can reach them.
+
+### What are Guards?
+- Classes that implement logic to decide whether a request is **allowed or denied**.
+- Implement the `CanActivate` interface, which requires a `canActivate()` method returning `true`/`false` (or a Promise/Observable of one).
+- Run **before** the route handler executes.
+- Common use cases:
+  - Authentication & authorization
+  - Securing private routes
+  - Avoiding duplicated auth checks in every controller
+  - Building role-based access control (RBAC)
+
+**Generate a guard via CLI:**
+```bash
+nest g guard guards/auth
+```
+Creates `auth.guard.ts` inside `src/guards/`.
+
+### Example — Basic Auth Guard
+
+```ts
+// guards/auth/auth.guard.ts
+import {
+  CanActivate,
+  ExecutionContext,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
+
+@Injectable()
+export class AuthGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest();
+    const authHeader = request.headers['authorization'];
+
+    if (!authHeader) {
+      throw new UnauthorizedException('No token provided');
+    }
+
+    // In a real app you'd verify a JWT here instead of just checking existence.
+    return true;
+  }
+}
+```
+
+**Applying the guard to a route:**
+```ts
+import { Controller, Get, Param, UseGuards } from '@nestjs/common';
+import { ProductService } from './product.service';
+import { AuthGuard } from 'src/guards/auth/auth.guard';
+
+@Controller('product')
+export class ProductController {
+  constructor(private readonly productService: ProductService) {}
+
+  @Get()
+  @UseGuards(AuthGuard)          // only requests with a valid auth header reach this route
+  getProduct() {
+    return this.productService.getAllProducts();
+  }
+
+  @Get(':id')                    // no guard — publicly accessible
+  getProductById(@Param('id') id: string) {
+    return this.productService.getProductById(Number(id));
+  }
+}
+```
+
+---
+
+## 16. Authorization (Role-Based Access Control)
+
+To restrict routes by **role** (e.g. only `admin` can access), you need three pieces:
+
+1. A **`Roles` decorator** — lets you tag a route with which roles are allowed.
+2. A **`Role` enum** — defines the valid role values.
+3. A **`RolesGuard`** — reads the tagged roles and compares them against the current user's role.
+
+**Generate the guard via CLI:**
+```bash
+nest g guard guards/roles/roles
+```
+
+### `role.enum.ts` — defines allowed roles
+
+```ts
+// guards/roles/role.enum.ts
+export enum Role {
+  User = 'user',
+  Admin = 'admin',
+}
+```
+
+### `roles.decorator.ts` — custom decorator to attach role metadata to a route
+
+```ts
+// guards/roles/roles.decorator.ts
+import { SetMetadata } from '@nestjs/common';
+import { Role } from './role.enum';
+
+export const ROLES_KEY = 'roles';
+
+export const Roles = (...roles: Role[]) => SetMetadata(ROLES_KEY, roles);
+```
+`SetMetadata` attaches custom metadata (here, the list of allowed roles) to a route handler or controller, which the guard can later read back using `Reflector`.
+
+### `roles.guard.ts` — checks the current request's role against the required roles
+
+```ts
+// guards/roles/roles.guard.ts
+import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Role } from './role.enum';
+import { ROLES_KEY } from './roles.decorator';
+
+@Injectable()
+export class RolesGuard implements CanActivate {
+  constructor(private reflector: Reflector) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    // Reads the roles set by @Roles(), checking both the method and the class
+    const requiredRoles = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+
+    // No @Roles() decorator on this route => no restriction, allow access
+    if (!requiredRoles || requiredRoles.length === 0) return true;
+
+    const request = context
+      .switchToHttp()
+      .getRequest<{ headers: Record<string, string> }>();
+
+    // In a real app, the role would come from a decoded JWT, not a raw header
+    const userRole = request.headers['x-user-role'] as Role;
+
+    return requiredRoles.includes(userRole);
+  }
+}
+```
+
+### Using it on a controller
+
+```ts
+// user-roles.controller.ts
+import { Controller, Get, UseGuards } from '@nestjs/common';
+import { Role } from 'src/guards/roles/role.enum';
+import { Roles } from 'src/guards/roles/roles.decorator';
+import { RolesGuard } from 'src/guards/roles/roles.guard';
+
+@Controller('user-roles')
+export class UserRolesController {
+  @Get('admin-data')
+  @UseGuards(RolesGuard)
+  @Roles(Role.Admin)              // only Role.Admin can access this route
+  getAdminData() {
+    return { message: 'Only admin can access' };
+  }
+
+  @Get('user-data')               // no guard/roles — open to everyone
+  getUser() {
+    return { message: 'Anyone can access' };
+  }
+}
+```
+
+**How the pieces connect:**
+1. `@Roles(Role.Admin)` tags the `admin-data` route with `['admin']` as metadata.
+2. `@UseGuards(RolesGuard)` makes `RolesGuard.canActivate()` run before the handler.
+3. Inside the guard, `Reflector.getAllAndOverride()` reads back that `['admin']` metadata.
+4. The guard compares it against the caller's role (from the `x-user-role` header here, or from a decoded JWT in a real app) and allows/denies accordingly.
+
+> **Tip for interviews:** Guards answer "*is this request allowed at all?*" (auth/authorization), while Pipes answer "*is this data valid/well-formed?*" (validation/transformation) — they solve different problems and both run before the route handler, but in different pipeline stages (guards → pipes → interceptors → handler).
