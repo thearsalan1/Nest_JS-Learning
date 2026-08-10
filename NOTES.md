@@ -64,3 +64,60 @@ used for routing , dependecy injection, validation, etc
 HOW TO CREATE CONTROLLER USEING CLI
 command - nest g controller <name>
 It create the contoller and add it to module
+
+SERVICES
+Typescript class with logic like calculations, data access, etc
+Used to write business logic in a clean and reusable way
+They are marked with @Injectable() so NestJS can use them
+
+WHY SERVICES
+To seprate logic from controllers
+Make code modular, clean, and testable
+Services can be reused in multiple places
+
+Imp points
+Always use @Injectable() decorator
+Inject services into controllers using constructor injection
+Services are part of the Dependency injection system
+Logic like fetching data, calculation API call etc
+
+command - nest g service product
+
+**** Important Logic ****
+we have to create injector in service means create logic like
+import { Injectable } from '@nestjs/common';
+
+@Injectable()
+export class ProductService {
+  private products = [
+    { id: 1, name: 'Mobile', price: 20000 },
+    { id: 2, name: 'Mobile', price: 20000 },
+    { id: 3, name: 'Mobile', price: 20000 },
+  ];
+  getAllProducts() {
+    return this.products;
+  }
+  getProductById(id: number) {
+    return this.products.find((product) => product.id === id);
+  }
+}
+
+This is like controller in express app
+
+After services we have to inject and use it to controller
+import { Controller, Get, Param } from '@nestjs/common';
+import { ProductService } from './product.service';
+
+@Controller('product')
+export class ProductController {
+  constructor(private readonly productService: ProductService) {}
+
+  @Get()
+  getProduct() {
+    return this.productService.getAllProducts();
+  }
+  @Get(':id')
+  getProductByid(@Param('id') id: string) {
+    return this.productService.getProductById(Number(id));
+  }
+}
