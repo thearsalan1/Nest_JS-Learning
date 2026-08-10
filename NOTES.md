@@ -197,3 +197,175 @@ A simple way to remember the flow:
 - **Architecture:** Modular, scalable, maintainable — encourages reusable, well-structured code.
 - **Flow:** Request → Controller → Service → Response.
 - **Everything is registered in a Module**, and modules are wired together starting from `AppModule`.
+
+---
+
+## 10. Dependency Injection (DI)
+
+**Definition:** A mechanism where the framework **automatically provides** the required dependencies (like services) to a class — you never create them manually with `new`.
+
+**Why it matters:**
+- Makes code **reusable**.
+- Makes **testing easier** (you can swap in a mock/fake service instead of the real one).
+- Promotes **loose coupling** — classes don't get tightly bound to each other's concrete implementations.
+
+### How it actually works inside a Module
+
+Every module has a `providers` array — this is where you register services so NestJS's DI container knows about them and can inject them wherever needed.
+
+```ts
+// product.module.ts
+import { Module } from '@nestjs/common';
+import { ProductController } from './product.controller';
+import { ProductService } from './product.service';
+
+@Module({
+  controllers: [ProductController],
+  providers: [ProductService],   // 👈 DI container registers ProductService here
+})
+export class ProductModule {}
+```
+
+Once `ProductService` is listed in `providers`, NestJS will **automatically create and inject an instance** of it anywhere it's asked for via constructor injection:
+
+```ts
+// product.controller.ts
+@Controller('product')
+export class ProductController {
+  // 👇 Nest sees ProductService is needed, looks it up in its DI container,
+  // and injects the same shared instance automatically.
+  constructor(private readonly productService: ProductService) {}
+}
+```
+
+> You never write `new ProductService()` yourself — Nest handles the object creation and hands it to whatever class asks for it in its constructor. That's Dependency Injection in action.
+
+---
+
+## 11. API & REST
+
+### What is an API?
+- **API** = Application Programming Interface.
+- Allows two applications to **talk to each other**.
+- Acts as a **bridge between frontend and backend**.
+
+### What is a REST API?
+- **REST** = Representational State Transfer.
+- A type of API that follows a specific set of rules/conventions.
+- Uses standard **HTTP methods** to perform actions.
+- Simple, stateless, and scalable.
+
+### HTTP Methods (CRUD)
+
+| Method | Meaning | Typical Use |
+|---|---|---|
+| **GET** | Read | Fetch data (e.g., get all products, or one by id). Doesn't modify anything. |
+| **POST** | Create | Send data to the server to create a new resource. |
+| **PUT** | Update (full) | Replace an entire existing resource with new data. |
+| **PATCH** | Update (partial) | Update only specific fields of an existing resource. |
+| **DELETE** | Delete | Remove a resource. |
+
+### Example — All 5 methods together in one Module
+
+**Service (`product.service.ts`):**
+```ts
+import { Injectable } from '@nestjs/common';
+
+@Injectable()
+export class ProductService {
+  private products = [
+    { id: 1, name: 'Mobile', price: 20000 },
+    { id: 2, name: 'Laptop', price: 55000 },
+  ];
+
+  findAll() {
+    return this.products;
+  }
+
+  findOne(id: number) {
+    return this.products.find((p) => p.id === id);
+  }
+
+  create(data: { name: string; price: number }) {
+    const newProduct = { id: Date.now(), ...data };
+    this.products.push(newProduct);
+    return newProduct;
+  }
+
+  update(id: number, data: { name: string; price: number }) {
+    const product = this.findOne(id);
+    if (product) Object.assign(product, data); // full replace
+    return product;
+  }
+
+  patch(id: number, data: Partial<{ name: string; price: number }>) {
+    const product = this.findOne(id);
+    if (product) Object.assign(product, data); // partial update
+    return product;
+  }
+
+  remove(id: number) {
+    this.products = this.products.filter((p) => p.id !== id);
+    return { message: `Product ${id} deleted` };
+  }
+}
+```
+
+**Controller (`product.controller.ts`):**
+```ts
+import {
+  Controller, Get, Post, Put, Patch, Delete,
+  Param, Body,
+} from '@nestjs/common';
+import { ProductService } from './product.service';
+
+@Controller('product')
+export class ProductController {
+  constructor(private readonly productService: ProductService) {}
+
+  @Get()
+  getAll() {
+    return this.productService.findAll();
+  }
+
+  @Get(':id')
+  getOne(@Param('id') id: string) {
+    return this.productService.findOne(Number(id));
+  }
+
+  @Post()
+  create(@Body() body: { name: string; price: number }) {
+    return this.productService.create(body);
+  }
+
+  @Put(':id')
+  update(@Param('id') id: string, @Body() body: { name: string; price: number }) {
+    return this.productService.update(Number(id), body);
+  }
+
+  @Patch(':id')
+  patch(@Param('id') id: string, @Body() body: Partial<{ name: string; price: number }>) {
+    return this.productService.patch(Number(id), body);
+  }
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.productService.remove(Number(id));
+  }
+}
+```
+
+**Module (`product.module.ts`):**
+```ts
+import { Module } from '@nestjs/common';
+import { ProductController } from './product.controller';
+import { ProductService } from './product.service';
+
+@Module({
+  controllers: [ProductController],
+  providers: [ProductService],
+})
+export class ProductModule {}
+```
+
+> Notice how DI ties this whole example together: `ProductModule` registers `ProductService` as a provider → `ProductController` asks for it in its constructor → Nest injects it automatically → each REST endpoint (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) just calls the matching service method.
