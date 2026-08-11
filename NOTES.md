@@ -763,3 +763,364 @@ export class UserRolesController {
 4. The guard compares it against the caller's role (from the `x-user-role` header here, or from a decoded JWT in a real app) and allows/denies accordingly.
 
 > **Tip for interviews:** Guards answer "*is this request allowed at all?*" (auth/authorization), while Pipes answer "*is this data valid/well-formed?*" (validation/transformation) — they solve different problems and both run before the route handler, but in different pipeline stages (guards → pipes → interceptors → handler).
+
+---
+
+## 17. Exception Filters
+
+**Definition:** Exception filters handle errors and exceptions in a **centralized** way — instead of wrapping every controller method in `try/catch`, a filter catches errors thrown anywhere in the request pipeline and formats a consistent error response.
+
+- Help manage app-wide error-handling logic cleanly and consistently.
+- Can be applied at the **method**, **controller**, or **global** level.
+- The `@Catch()` decorator defines which exception type(s) a filter handles.
+  - `@Catch()` with no argument → catches **everything** (all exceptions, not just Nest's `HttpException`).
+  - `@Catch(HttpException)` → catches only `HttpException` (and its subclasses like `BadRequestException`, `UnauthorizedException`, etc).
+- A filter implements the `ExceptionFilter` interface, which requires a `catch(exception, host)` method.
+
+**Generate a filter via CLI:**
+```bash
+nest g filter filters/http-exception
+```
+Creates `http-exception.filter.ts` inside `src/filters/`.
+
+### Example — HTTP Exception Filter
+
+```ts
+// filters/http-exception/http-exception.filter.ts
+import {
+  ArgumentsHost,
+  Catch,
+  ExceptionFilter,
+  HttpException,
+  HttpStatus,
+} from '@nestjs/common';
+import { Request, Response } from 'express';
+
+@Catch(HttpException)
+export class HttpExceptionFilter implements ExceptionFilter {
+  catch(exception: HttpException, host: ArgumentsHost) {
+    // ArgumentsHost gives access to the underlying request/response,
+    // regardless of the transport (HTTP, WebSockets, gRPC, etc).
+    const ctx = host.switchToHttp();
+    const response = ctx.getResponse<Response>();
+    const request = ctx.getRequest<Request>();
+    const status = exception.getStatus();
+
+    response.status(status).json({
+      statusCode: status,
+      timestamp: new Date().toISOString(),
+      path: request.url,
+      message: exception.message,
+    });
+  }
+}
+```
+
+> **Note:** This filter is typed with `@Catch(HttpException)`, which is safer than a bare `@Catch()` — a bare `@Catch()` would also intercept plain JavaScript errors (e.g. a `TypeError` from a bug), which don't have a `.getStatus()` method and would crash the filter itself. If you want a true catch-all, use `@Catch()` and check `exception instanceof HttpException` before calling `.getStatus()`, otherwise fall back to a generic `500`.
+
+### Applying the filter
+
+```ts
+import {
+  Controller,
+  Get,
+  Param,
+  ParseIntPipe,
+  UseFilters,
+} from '@nestjs/common';
+import { HttpExceptionFilter } from 'src/filters/http-exception/http-exception.filter';
+
+@Controller('exception')
+@UseFilters(HttpExceptionFilter)   // applies to every route in this controller
+export class ExceptionController {
+  @Get('hello/:id')
+  getHello(@Param('id', ParseIntPipe) id: number) {
+    return { message: `Your id is ${id}` };
+  }
+}
+```
+
+If `id` isn't a valid integer, `ParseIntPipe` throws a `BadRequestException` automatically — the filter catches it and returns a clean, consistent JSON error shape instead of Nest's default error format.
+
+**Levels of application:**
+```ts
+@UseFilters(HttpExceptionFilter)          // method-level (on a single route handler)
+@Controller() @UseFilters(HttpExceptionFilter)  // controller-level (all routes in the controller)
+```
+For **global** application (catches exceptions from every controller in the app), register it in `main.ts`:
+```ts
+app.useGlobalFilters(new HttpExceptionFilter());
+```
+
+---
+
+## 18. Middleware
+
+**Definition:** Middleware is a function that runs **before the request reaches the route handler** (and even before guards, in Express-based Nest apps) — it sits at the very front of the request pipeline.
+
+**Common use cases:**
+- Logging incoming requests.
+- Checking/attaching authentication tokens.
+- Transforming the request object.
+- Blocking or redirecting a request early.
+- Setting response headers.
+
+**Generate middleware via CLI:**
+```bash
+nest g middleware middlewares/logger
+```
+Creates `logger.middleware.ts` inside `src/middlewares/`.
+
+### Example — Logger Middleware
+
+```ts
+// middlewares/logger/logger.middleware.ts
+import { Injectable, NestMiddleware } from '@nestjs/common';
+import { Request, Response, NextFunction } from 'express';
+
+@Injectable()
+export class LoggerMiddleware implements NestMiddleware {
+  use(req: Request, res: Response, next: NextFunction) {
+    console.log(`[${req.method}] - [${req.url}]`);
+    next();   // MUST call next() or the request will hang forever
+  }
+}
+```
+- Implements `NestMiddleware`, which requires a `use(req, res, next)` method — this is exactly the Express middleware signature, since Nest middleware is Express middleware under the hood.
+- Calling `next()` passes control to the next middleware (or the route handler if this is the last one). Forgetting `next()` means the request never resolves.
+
+### Registering middleware (via `AppModule`)
+
+Unlike controllers/services/guards, middleware is **not** applied with a decorator on the route — it's wired up in a module's `configure()` method, which requires the module class to implement `NestModule`.
+
+```ts
+// app.module.ts
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
+import { LoggerMiddleware } from './middlewares/logger/logger.middleware';
+// ...other imports
+
+@Module({
+  imports: [/* ... */],
+  controllers: [/* ... */],
+  providers: [/* ... */],
+})
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply(LoggerMiddleware)
+      .forRoutes('*');   // '*' = apply to every route in the app
+  }
+}
+```
+
+**`forRoutes()` can also be scoped**, e.g.:
+```ts
+consumer.apply(LoggerMiddleware).forRoutes('product');          // only /product routes
+consumer.apply(LoggerMiddleware).forRoutes(ProductController);  // only routes in this controller
+consumer
+  .apply(LoggerMiddleware)
+  .exclude('product/health')                                    // skip specific routes
+  .forRoutes('*');
+```
+
+---
+
+## 19. Middleware vs Guard
+
+A common interview question — both run "before" the handler, but they solve different problems and come from different layers:
+
+| | **Middleware** | **Guard** |
+|---|---|---|
+| **Origin** | An Express.js concept — Nest just wraps it. | A Nest-specific concept, not available in plain Express. |
+| **Purpose** | General-purpose pre-processing: logging, request transformation, setting headers, blocking/redirecting. | Specifically decides **authorization** — is this request allowed to proceed? |
+| **Access to Nest context** | No access to Nest's `ExecutionContext` (route handler metadata, decorators, etc). | Has full access to `ExecutionContext`, so it can read decorator metadata (e.g. `@Roles()`) via `Reflector`. |
+| **Decorators** | Cannot use Nest decorators inside it. | Can be combined with custom decorators (e.g. `@Roles()`, `@Public()`). |
+| **Registration** | Wired up in a module's `configure()` method. | Applied directly on a controller/route via `@UseGuards()`, or globally. |
+| **Runs relative to guards** | Runs **before** guards. | Runs **after** middleware, **before** the route handler. |
+
+> **Rule of thumb:** Middleware = "do this for every/many requests regardless of what route it is" (logging, headers). Guard = "should *this specific* request be allowed to reach *this specific* route" (auth/authorization).
+
+---
+
+## 20. Lifecycle Events (Hooks)
+
+**Definition:** Special methods that Nest calls **automatically** at specific points in a module's, service's (provider's), or the whole application's life — from startup to shutdown.
+
+**Why they matter:**
+- Run setup code when the app/module/service is initialized (e.g. open a DB connection).
+- Run cleanup code when the app/module/service is being destroyed (e.g. close a DB connection, flush logs).
+- Useful for: database connections, logging setup, releasing external resources, cron/scheduler teardown, etc.
+
+### The hooks, in the order they actually fire
+
+| Hook | Interface | When it runs |
+|---|---|---|
+| `onModuleInit()` | `OnModuleInit` | After the host module's dependencies have been resolved, during app startup. |
+| `onApplicationBootstrap()` | `OnApplicationBootstrap` | After **all** modules have finished initializing — the whole app is fully wired up. |
+| *(app runs and serves requests)* | | |
+| `onModuleDestroy()` | `OnModuleDestroy` | When a shutdown signal is received, before the module starts tearing down. |
+| `beforeApplicationShutdown()` | `BeforeApplicationShutdown` | After `onModuleDestroy()` across all modules, right before the app actually shuts down. Receives the OS signal (e.g. `SIGTERM`) as an argument. |
+| `onApplicationShutdown()` | `OnApplicationShutdown` | The very last hook — called right before the Node process exits. |
+
+> ⚠️ **Important:** The **shutdown** hooks (`onModuleDestroy`, `beforeApplicationShutdown`, `onApplicationShutdown`) only fire if you explicitly enable them with `app.enableShutdownHooks()` in `main.ts` — otherwise Nest skips listening for shutdown signals entirely, for performance reasons.
+
+### Example — Database Service using lifecycle hooks
+
+```ts
+// database/database.service.ts
+import {
+  Injectable,
+  OnModuleInit,
+  OnApplicationShutdown,
+} from '@nestjs/common';
+
+@Injectable()
+export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
+  private isConnected = false;
+
+  async onModuleInit() {
+    // e.g. await this.client.connect();
+    this.isConnected = true;
+    console.log('Database connected!');
+  }
+
+  async onApplicationShutdown(signal?: string) {
+    // e.g. await this.client.disconnect();
+    this.isConnected = false;
+    console.log(`Database disconnected due to app shutdown. Signal: ${signal}`);
+  }
+
+  getStatus() {
+    return this.isConnected ? 'Connected' : 'Disconnected';
+  }
+}
+```
+
+```ts
+// database/database.controller.ts
+import { Controller, Get } from '@nestjs/common';
+import { DatabaseService } from './database.service';
+
+@Controller('database')
+export class DatabaseController {
+  constructor(private readonly databaseService: DatabaseService) {}
+
+  @Get('status')
+  getStatus() {
+    return { status: this.databaseService.getStatus() };
+  }
+}
+```
+
+**Enabling shutdown hooks (`main.ts`):**
+```ts
+import { NestFactory } from '@nestjs/core';
+import { ValidationPipe } from '@nestjs/common';
+import { AppModule } from './app.module';
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+
+  app.useGlobalPipes(
+    new ValidationPipe({
+      whitelist: true,
+      forbidNonWhitelisted: true,
+    }),
+  );
+
+  app.enableShutdownHooks();   // without this, onModuleDestroy/onApplicationShutdown never fire
+
+  await app.listen(process.env.PORT ?? 3000);
+}
+bootstrap();
+```
+
+---
+
+## 21. Environment Variables (`@nestjs/config`)
+
+**Why:** Environment variables store values that **change depending on the environment** — database URLs, API keys, secrets, port numbers — so they're never hardcoded or committed to source control.
+
+**Install:**
+```bash
+npm install @nestjs/config
+```
+
+**Create a `.env` file** at the project root:
+```
+DATABASE_URL=postgres://user:password@localhost:5432/mydb
+PORT=3000
+```
+> Add `.env` to `.gitignore` — it should never be committed, since it holds secrets.
+
+### Register `ConfigModule` globally
+
+```ts
+// app.module.ts
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,   // makes ConfigService available everywhere without re-importing
+    }),
+    // ...other modules
+  ],
+})
+export class AppModule {}
+```
+
+### Injecting `ConfigService` to read values
+
+```ts
+// ev/ev.service.ts
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+
+@Injectable()
+export class EvService {
+  constructor(private readonly configService: ConfigService) {}
+
+  getDbUrl() {
+    // The generic <string> gives you a typed return value instead of `any`
+    return this.configService.get<string>('DATABASE_URL');
+  }
+}
+```
+
+```ts
+// ev/ev.controller.ts
+import { Controller, Get } from '@nestjs/common';
+import { EvService } from './ev.service';
+
+@Controller('ev')
+export class EvController {
+  constructor(private readonly evService: EvService) {}
+
+  @Get()
+  getUrl() {
+    return this.evService.getDbUrl();
+  }
+}
+```
+
+### Extra: validating required env vars
+
+A common production upgrade is validating that required env vars actually exist at startup, instead of finding out at runtime when something breaks:
+
+```bash
+npm install joi
+```
+```ts
+import * as Joi from 'joi';
+
+ConfigModule.forRoot({
+  isGlobal: true,
+  validationSchema: Joi.object({
+    DATABASE_URL: Joi.string().required(),
+    PORT: Joi.number().default(3000),
+  }),
+});
+```
+If a required variable is missing, the app **fails fast at startup** with a clear error instead of throwing an obscure error deep inside a service later.
