@@ -1713,7 +1713,391 @@ export class StudentController {
 
 ---
 
-## 22. Master Cheat-Sheet — full request pipeline order
+## 22. PostgreSQL + TypeORM in NestJS
+
+Everything so far (Section 20–21) used **MongoDB** — a NoSQL, document-based database. This section covers the other major path: a **SQL, relational** database (PostgreSQL) using an ORM (TypeORM). Understanding both matters because they solve the same problem — persisting data — with fundamentally different philosophies, and interviewers love asking "when would you pick one over the other?"
+
+### What is PostgreSQL? (from scratch)
+
+**PostgreSQL ("Postgres")** is a powerful, open-source **relational database**. "Relational" means data is stored in **tables**, made up of **rows** and **columns**, and you interact with it using **SQL** (Structured Query Language).
+
+This is a fundamentally different model from MongoDB:
+
+| | MongoDB (NoSQL) | PostgreSQL (SQL) |
+|---|---|---|
+| Storage unit | Document (JSON-like) | Row, inside a Table |
+| Schema | Flexible — can change anytime, fields aren't strictly enforced | **Fixed** — every column has a defined type, enforced by the database itself |
+| Relationships | Optional, app-managed (embedding/referencing, `.populate()`) | Built-in, database-enforced (foreign keys, joins) |
+| Query language | Mongoose methods (`.find()`, `.populate()`) | SQL (`SELECT`, `JOIN`, `WHERE`) |
+
+**Why Postgres is trusted for serious, structured data:** it's known for **stability, performance, and data integrity** — specifically because it's **ACID-compliant**:
+- **A**tomicity — a transaction either fully completes or fully fails; no half-done writes.
+- **C**onsistency — the database always moves from one valid state to another (constraints, foreign keys, etc. are enforced).
+- **I**solation — concurrent transactions don't interfere with each other.
+- **D**urability — once a transaction is committed, it survives even a crash.
+
+This matters most for data where correctness is critical — banking, inventory counts, anything with money or strict business rules — which is why relational databases remain the default choice for that kind of data, even in a NoSQL-heavy world.
+
+### Why use Postgres?
+
+- **Free and open-source** — no licensing cost, huge community.
+- Handles **complex queries, joins, transactions, and indexing** natively and efficiently — things that require extra application-level work in MongoDB.
+- **Scalable and secure** — used at every scale, from small startups to large enterprises.
+- Widely adopted — meaning strong tooling, documentation, and hiring pool familiarity.
+
+### The "power move" — Postgres supports SQL *and* NoSQL-style data
+
+Postgres isn't purely rigid. It has a `JSON`/`JSONB` column type, which lets you store a flexible, schema-less JSON blob **inside** an otherwise strict relational table. That means you get:
+- The **relational** guarantees (foreign keys, joins, ACID transactions) for your core structured data.
+- The **flexibility** of a NoSQL-style document for any part of your data that genuinely doesn't have a fixed shape (e.g. user preferences, dynamic metadata).
+
+This hybrid ability is a big reason Postgres is often chosen over MySQL for modern applications.
+
+### What is TypeORM?
+
+**TypeORM** is an **ORM (Object-Relational Mapper)** for TypeScript/JavaScript. Its job is to let you interact with a SQL database using **TypeScript classes and objects**, instead of writing raw SQL strings by hand.
+
+- It connects your NestJS app to PostgreSQL and lets you write **OOP-style code**: you define a table as a **class**, decorated with metadata, and TypeORM translates your method calls (`.save()`, `.find()`, etc.) into the actual SQL behind the scenes.
+- This is conceptually the exact same idea as **Mongoose was for MongoDB** — Mongoose maps JS classes to MongoDB documents; TypeORM maps JS classes to Postgres tables. If Section 20 made sense to you, TypeORM will feel very familiar.
+
+### Setup — step by step
+
+1. **Create the Nest app** (same as always): `nest new my-project`
+2. **Get a Postgres database.** You need an actual running Postgres instance somewhere. A common, easy route mentioned here: **Supabase** (a popular open-source alternative to Firebase) — it gives you a hosted Postgres database for free. From your Supabase project, copy the **"session pooler"** connection string and add it to your `.env` file (same idea as `MONGO_URI` from Section 19).
+3. **Install the required packages:**
+```bash
+npm install @nestjs/config @nestjs/typeorm typeorm pg
+```
+   - `@nestjs/typeorm` — Nest's wrapper/integration around TypeORM.
+   - `typeorm` — the actual ORM library.
+   - `pg` — the low-level PostgreSQL driver that TypeORM uses under the hood to actually talk to Postgres.
+
+4. **Create a module for your feature**, and inside it, create an **entity file** — TypeORM's equivalent of a Mongoose schema file.
+
+### Entities — the TypeORM equivalent of a Schema
+
+**What is an Entity?** A class, decorated with `@Entity()`, that represents one **table**. Each property decorated with `@Column()` becomes a **column** in that table.
+
+```ts
+// user.entity.ts
+import { Entity, PrimaryGeneratedColumn, Column } from 'typeorm';
+
+@Entity()                              // marks this class as a database table (defaults to table name "user")
+export class User {
+  @PrimaryGeneratedColumn()            // auto-incrementing primary key column ("id" — TypeORM's equivalent of Mongo's _id)
+  id!: number;
+
+  @Column()                            // a regular table column, type inferred from the TS type (string -> varchar/text)
+  name!: string;
+}
+```
+
+**Registering the entity in its module:**
+```ts
+// user.module.ts
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { User } from './user.entity';
+
+@Module({
+  imports: [TypeOrmModule.forFeature([User])],   // makes this entity's Repository injectable inside this module
+})
+export class UserModule {}
+```
+
+**Connecting to the database — root setup in `AppModule`:**
+```ts
+// app.module.ts
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+import { UserModule } from './user/user.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot(),                    // loads .env, same as the MongoDB setup in Section 19
+    TypeOrmModule.forRoot({
+      type: 'postgres',
+      url: process.env.DATABASE_URL,           // the Supabase (or any Postgres) connection string
+      autoLoadEntities: true,                  // automatically picks up every entity registered via forFeature() across the app — no need to manually list them all here
+      synchronize: true,                       // auto-creates/updates tables to match your entity classes — see warning below
+    }),
+    UserModule,
+  ],
+  controllers: [AppController],
+  providers: [AppService],
+})
+export class AppModule {}
+```
+
+> ⚠️ **`synchronize: true` warning:** this tells TypeORM to automatically alter your actual database tables to match whatever your entity classes currently look like — incredibly convenient in development (change a class, table updates itself, no manual SQL needed), but **dangerous in production**: it can silently drop columns or lose data if an entity changes unexpectedly. Production apps typically turn this off and use TypeORM's **migrations** system instead, which requires explicit, reviewable steps to change the schema.
+
+### CRUD Operations — the Repository pattern
+
+TypeORM gives every entity a **Repository** — an object with built-in methods (`find`, `save`, `update`, `delete`, etc.) for that specific table. You inject it with `@InjectRepository(Entity)`, the TypeORM equivalent of Mongoose's `@InjectModel()`.
+
+#### CREATE
+
+```ts
+// employees.entity.ts
+import { Column, Entity, PrimaryGeneratedColumn } from 'typeorm';
+
+@Entity()
+export class Employee {
+  @PrimaryGeneratedColumn()
+  id!: number;
+
+  @Column()
+  name!: string;
+
+  @Column()
+  position!: string;
+
+  @Column()
+  department!: string;
+}
+```
+
+```ts
+// employees.module.ts
+import { Module } from '@nestjs/common';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { EmployeesService } from './employees.service';
+import { EmployeesController } from './employees.controller';
+import { Employee } from './employees.entity';
+
+@Module({
+  imports: [TypeOrmModule.forFeature([Employee])],
+  providers: [EmployeesService],
+  controllers: [EmployeesController],
+})
+export class EmployeesModule {}
+```
+
+```ts
+// employees.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { Employee } from './employees.entity';
+
+@Injectable()
+export class EmployeesService {
+  constructor(
+    @InjectRepository(Employee) private employeeRepository: Repository<Employee>,
+  ) {}
+
+  async create(employeeData: Partial<Employee>): Promise<Employee> {
+    const employee = this.employeeRepository.create(employeeData);   // builds an Employee INSTANCE in memory — does NOT touch the database yet
+    return this.employeeRepository.save(employee);                  // THIS actually runs the INSERT SQL and persists it
+  }
+}
+```
+> This is the exact same two-step pattern as Mongoose's `new this.studentModel(data)` + `.save()` from Section 20 — `repository.create()` just builds the object shape, `repository.save()` is what actually writes to the database.
+
+```ts
+// employees.controller.ts
+import { Body, Controller, Post } from '@nestjs/common';
+import { EmployeesService } from './employees.service';
+import { Employee } from './employees.entity';
+
+@Controller('employees')
+export class EmployeesController {
+  constructor(private readonly employeeService: EmployeesService) {}
+
+  @Post()
+  async createEmployee(@Body() body: Partial<Employee>): Promise<Employee> {
+    return this.employeeService.create(body);
+  }
+}
+```
+
+**Execution Flow (`POST /employees`):** Client sends `{ name, position, department }` → controller passes it to `create()` → `repository.create(data)` builds an in-memory `Employee` object (no `id` yet) → `repository.save(employee)` runs the actual `INSERT INTO employee (...) VALUES (...)` SQL → Postgres assigns the auto-incrementing `id` → the fully saved entity (now including `id`) is returned to the client.
+
+#### READ (with a correction on route param typing)
+
+```ts
+// employees.service.ts (extended)
+import { Injectable, NotFoundException } from '@nestjs/common';
+
+async get(): Promise<Employee[]> {
+  return this.employeeRepository.find();          // SELECT * FROM employee — fetch everything
+}
+
+async getById(id: number): Promise<Employee> {
+  const employee = await this.employeeRepository.findOneBy({ id });   // SELECT * FROM employee WHERE id = $1
+  if (!employee) {
+    throw new NotFoundException(`Employee with Id: ${id} not found`);
+  }
+  return employee;
+}
+```
+
+```ts
+// employees.controller.ts (extended)
+import { Body, Controller, Get, Param, ParseIntPipe, Post } from '@nestjs/common';
+
+@Get()
+async findAll(): Promise<Employee[]> {
+  return this.employeeService.get();
+}
+
+@Get(':id')
+async getById(@Param('id', ParseIntPipe) id: number): Promise<Employee> {
+  return this.employeeService.getById(id);
+}
+```
+
+> **⭐ Correction — "why `@Param('id') id: number` alone isn't actually safe":** Just writing `id: number` as the TypeScript type does **not** convert anything at runtime — same lesson as the DTO/interface point back in Section 11: TypeScript types vanish once compiled. Every value coming out of a URL is *always* a raw **string**, no matter what you annotate it as. Without `ParseIntPipe`, `id` is really still `"5"` (a string) at runtime, despite what the type claims — and passing a string where the database expects a number can cause subtle bugs or query mismatches. Adding `ParseIntPipe` (as shown above) is what actually performs the string → number conversion **before** the controller method runs, making the `number` type annotation true at runtime, not just on paper.
+
+**Execution Flow (`GET /employees/5`):** Request arrives → `ParseIntPipe` converts the raw `"5"` from the URL into the actual number `5` *before* `getById()` runs → controller calls `employeeService.getById(5)` → `findOneBy({ id: 5 })` runs `SELECT * FROM employee WHERE id = 5 LIMIT 1` → if nothing comes back, `NotFoundException` is thrown, which Nest automatically turns into a `404` response with the given message → if found, the employee is returned as JSON.
+
+---
+
+### UPDATE — two different approaches, and when to use each
+
+TypeORM gives you two distinct ways to update a row, and they behave differently — worth knowing both for interviews.
+
+**Approach 1 — `repository.update()`: direct, no fetch needed**
+Runs an `UPDATE` SQL statement directly against the database, based on a criteria object, without first loading the row into memory.
+
+```ts
+async updateEmployee(id: number, data: Partial<Employee>): Promise<Employee> {
+  const result = await this.employeeRepository.update({ id }, data);
+  // `result` is an UpdateResult (metadata like affected row count) — NOT the updated entity itself.
+
+  if (result.affected === 0) {
+    throw new NotFoundException(`Employee with Id: ${id} not found`);
+  }
+
+  return this.getById(id);   // fetch the fresh row afterward if you want to return the updated entity to the client
+}
+```
+- **Fast** — one query, no extra fetch (unless you want to return the updated row, like above).
+- Behaves like a **PATCH**: only the fields present in `data` are changed in the SQL `UPDATE ... SET` clause — other columns are left untouched. (This is the SQL-world equivalent of Mongoose's default `findByIdAndUpdate` merge behavior from Section 20.)
+- Downside: doesn't run entity-level hooks/listeners, and doesn't validate that the row existed *before* running the update — you have to check `result.affected` yourself.
+
+**Approach 2 — fetch, mutate, then `save()`: entity-aware**
+Loads the actual entity first, changes its properties in memory, then saves it back.
+
+```ts
+async updateEmployeeFull(id: number, data: Partial<Employee>): Promise<Employee> {
+  const employee = await this.employeeRepository.findOneBy({ id });
+  if (!employee) {
+    throw new NotFoundException(`Employee with Id: ${id} not found`);
+  }
+
+  Object.assign(employee, data);          // merge new data onto the existing entity instance in memory
+  return this.employeeRepository.save(employee);   // save() sees the entity already HAS an id, so it runs an UPDATE instead of an INSERT
+}
+```
+- Slightly slower (two queries: a `SELECT` then an `UPDATE`), but you get to work with — and validate against — the actual current entity before saving.
+- `repository.save()` is smart: if the entity object already has its primary key set (because it was fetched from the DB), TypeORM knows to run an `UPDATE`; if not, it runs an `INSERT`. This dual behavior is exactly why `save()` is used for both create and update in TypeORM.
+
+```ts
+// employees.controller.ts (extended)
+import { Patch } from '@nestjs/common';
+
+@Patch(':id')
+async update(@Param('id', ParseIntPipe) id: number, @Body() body: Partial<Employee>): Promise<Employee> {
+  return this.employeeService.updateEmployee(id, body);
+}
+```
+
+**Execution Flow (`PATCH /employees/5` with `{ position: "Senior Developer" }`):** Request arrives → `ParseIntPipe` converts `id` to `5` → `updateEmployee(5, { position: "Senior Developer" })` runs → `repository.update({ id: 5 }, { position: "Senior Developer" })` executes `UPDATE employee SET position = 'Senior Developer' WHERE id = 5` → only that one column changes; `name` and `department` are untouched → the fresh row is fetched and returned to the client.
+
+---
+
+### DELETE — two different approaches here too
+
+**Approach 1 — `repository.delete()`: direct, no fetch needed**
+```ts
+async deleteEmployee(id: number): Promise<{ message: string }> {
+  const result = await this.employeeRepository.delete({ id });   // runs DELETE FROM employee WHERE id = $1 directly
+
+  if (result.affected === 0) {
+    throw new NotFoundException(`Employee with Id: ${id} not found`);
+  }
+  return { message: `Employee ${id} deleted` };
+}
+```
+- One query, fast, doesn't need the entity loaded first.
+- Like `update()`, it returns a `DeleteResult` (metadata, not the deleted entity) — so check `result.affected` to know whether anything was actually deleted.
+
+**Approach 2 — fetch, then `remove()`: entity-aware**
+```ts
+async deleteEmployeeEntity(id: number): Promise<Employee> {
+  const employee = await this.employeeRepository.findOneBy({ id });
+  if (!employee) {
+    throw new NotFoundException(`Employee with Id: ${id} not found`);
+  }
+  return this.employeeRepository.remove(employee);   // needs an actual entity instance, not just an id
+}
+```
+- Needed if you rely on TypeORM's entity lifecycle hooks (`@BeforeRemove()`, etc.) or cascading deletes to related entities — those only fire when TypeORM has the actual entity object to work with, not just a raw `WHERE id = ...` criteria.
+
+```ts
+// employees.controller.ts (extended)
+import { Delete } from '@nestjs/common';
+
+@Delete(':id')
+async remove(@Param('id', ParseIntPipe) id: number) {
+  return this.employeeService.deleteEmployee(id);
+}
+```
+
+**Execution Flow (`DELETE /employees/5`):** Request arrives → `id` parsed to `5` → `deleteEmployee(5)` runs `repository.delete({ id: 5 })` → Postgres executes `DELETE FROM employee WHERE id = 5` → `result.affected` tells us whether a row was actually removed → confirmation message sent back.
+
+---
+
+### FILTERING / QUERYING — going beyond "get all" or "get by id"
+
+Real apps almost never just do `find()` with nothing — you usually need to filter, search, sort, and paginate. TypeORM's `find()` accepts a rich options object for exactly this.
+
+```ts
+import { Like, In, Between, MoreThan, Not } from 'typeorm';
+
+// 1. Simple equality filter — WHERE department = 'Engineering'
+async findByDepartment(department: string): Promise<Employee[]> {
+  return this.employeeRepository.find({ where: { department } });
+}
+
+// 2. Partial text search — WHERE name ILIKE '%ars%'  (Like is case-sensitive by default in Postgres, ILIKE variants exist too)
+async searchByName(query: string): Promise<Employee[]> {
+  return this.employeeRepository.find({ where: { name: Like(`%${query}%`) } });
+}
+
+// 3. Multiple allowed values — WHERE department IN ('Engineering', 'Design')
+async findByDepartments(departments: string[]): Promise<Employee[]> {
+  return this.employeeRepository.find({ where: { department: In(departments) } });
+}
+
+// 4. Combining conditions — WHERE department = 'Engineering' AND position != 'Intern'
+async findSeniorEngineers(): Promise<Employee[]> {
+  return this.employeeRepository.find({
+    where: { department: 'Engineering', position: Not('Intern') },
+  });
+}
+
+// 5. Sorting + pagination — ORDER BY name ASC LIMIT 10 OFFSET 20  (page 3, 10 per page)
+async paginate(page: number, limit: number): Promise<Employee[]> {
+  return this.employeeRepository.find({
+    order: { name: 'ASC' },
+    skip: (page - 1) * limit,   // how many rows to skip
+    take: limit,                // how many rows to return
+  });
+}
+```
+
+> **`Like`, `In`, `Between`, `MoreThan`, `Not`, etc.** are TypeORM's built-in **FindOperators** — special helper functions that build the right SQL comparison operator for you, so you don't have to hand-write raw SQL for common cases. For anything more complex than these options object filters can express (multi-table joins, subqueries, raw aggregate functions), TypeORM also provides a full **QueryBuilder** API (`this.employeeRepository.createQueryBuilder(...)`), which lets you construct arbitrarily complex SQL fluently — a more advanced topic, but good to know it exists once these simpler filters aren't enough.
+
+**Execution Flow (example: `GET /employees?department=Engineering&page=2`):** Controller reads the query params → calls `findByDepartment('Engineering')` (or a combined paginate + filter method) → TypeORM translates the `where`/`skip`/`take`/`order` options into a single SQL `SELECT ... WHERE department = 'Engineering' ORDER BY name ASC LIMIT 10 OFFSET 10` → Postgres runs it and returns only the matching, sorted, paginated rows → those rows are returned as the JSON response.
+
+---
+
+## 23. Master Cheat-Sheet — full request pipeline order
 
 ```
 Incoming Request
