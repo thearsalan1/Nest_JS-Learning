@@ -1002,9 +1002,262 @@ export class StudentController {
 
 > `.exec()` turns a Mongoose query into a proper Promise — without it, you technically get a "thenable" that behaves like a promise but isn't a true one, which can matter for error stack traces and chaining. Best practice: always call `.exec()`.
 
+### CRUD Operations — PUT (Full Update) vs PATCH (Partial Update)
+
+This is where a lot of confusion happens, so let's slow down here.
+
+**The key fact:** `this.studentModel.findByIdAndUpdate(id, data, { new: true })` — **by default** — does a **partial merge**. It only touches the fields present in `data`; anything you don't send stays untouched in the database. That default behavior is exactly what **PATCH** needs.
+
+So if you use that same plain version for **PUT**, it's technically wrong — PUT is supposed to mean *"replace the whole resource,"* so any field the client leaves out should be wiped/reset, not silently preserved. To get true "full replace" behavior in Mongoose, you need `{ overwrite: true }`, which tells MongoDB to swap out the entire document instead of merging fields.
+
+```ts
+// student.service.ts
+
+// ✅ Correct for PUT — full replace
+async updateCompleteStu(id: string, data: Partial<Student>): Promise<Student | null> {
+  // Plain findByIdAndUpdate WITHOUT overwrite would just merge — wrong for PUT.
+  const updated = await this.studentModel.findByIdAndUpdate(
+    id,
+    {
+      name: data.name ?? null,     // explicitly set to null if the client didn't send it —
+      age: data.age ?? null,       // this is what "full replace" actually means: whatever
+      email: data.email ?? null,   // isn't sent gets cleared, not left as-is.
+    },
+    { overwrite: true, new: true },  // overwrite: true = replace the ENTIRE document
+  );
+  return updated;
+}
+
+// ✅ Correct for PATCH — partial merge (this is the DEFAULT Mongoose behavior)
+async updateStudent(id: string, data: Partial<Student>): Promise<Student | null> {
+  return this.studentModel.findByIdAndUpdate(id, data, { new: true }).exec();
+  // No `overwrite` here — only the fields present in `data` get changed.
+  // Fields the client didn't send are left completely alone.
+}
+```
+
+```ts
+// student.controller.ts
+
+@Put(':id')                                 // PUT → full replace → use the overwrite version
+async updateFullStu(@Param('id') id: string, @Body() data: Partial<Student>) {
+  return this.studentService.updateCompleteStu(id, data);
+}
+
+@Patch(':id')                               // PATCH → partial update → use the plain (non-overwrite) version
+async patchStu(@Param('id') id: string, @Body() data: Partial<Student>) {
+  return this.studentService.updateStudent(id, data);
+}
+```
+
+> **⭐ Interview note — "Why did PUT and PATCH look the same, and why was the overwrite version 'correct' only for PUT?"**
+> In the raw draft, both `@Put()` and `@Patch()` were wired to call the *same* `updateCompleteStu()` (the overwrite version). That's a bug: pointing **PATCH** at the overwrite method means a partial update request would accidentally **wipe out** any field the client didn't include (since `overwrite: true` replaces the whole document). The fix is what's shown above — **two separate service methods**: the `overwrite: true` version is only correct for PUT (because PUT's whole contract is "replace everything"), while PATCH must keep using plain `findByIdAndUpdate` without `overwrite`, so it only touches the fields actually sent.
+
+**Execution Flow (`PUT /student/64f...` with body `{ name: "New Name" }`, no `age`/`email` sent):** Request arrives → `updateFullStu()` receives `id` + partial body → calls `updateCompleteStu()` → since `age`/`email` weren't sent, `data.age ?? null` and `data.email ?? null` resolve to `null` → `overwrite: true` tells MongoDB to replace the *entire* document with `{ name: "New Name", age: null, email: null }` → the student's old age/email are gone. **This is correct PUT behavior** — the client was expected to send the full resource.
+
+**Execution Flow (`PATCH /student/64f...` with body `{ name: "New Name" }`, no `age`/`email` sent):** Request arrives → `patchStu()` receives `id` + partial body → calls `updateStudent()` → plain `findByIdAndUpdate(id, { name: "New Name" }, { new: true })` → only `name` changes in the database; `age` and `email` are left exactly as they were. **This is correct PATCH behavior.**
+
+### CRUD Operations — DELETE
+
+```ts
+// student.service.ts
+async deleteStudent(id: string): Promise<Student | null> {
+  return this.studentModel.findByIdAndDelete(id);
+}
+```
+
+```ts
+// student.controller.ts
+@Delete(':id')
+async deleteStudent(@Param('id') id: string) {
+  return this.studentService.deleteStudent(id);
+}
+```
+
+**Execution Flow:** Client sends `DELETE /student/64f...` → controller extracts `id` from the URL → calls `studentService.deleteStudent(id)` → `findByIdAndDelete()` removes the matching document from MongoDB and returns it (or `null` if nothing matched) → that (now-deleted) document, or `null`, is sent back as confirmation to the client.
+
 ---
 
-## 21. Master Cheat-Sheet — full request pipeline order
+## 21. Data Relationships in MongoDB
+
+**What this means:** How documents in different (or the same) collections connect to and reference each other — MongoDB's equivalent of "foreign keys" in SQL, except it's optional and flexible, not enforced by the database itself.
+
+There are two fundamentally different strategies: **Embedding** and **Referencing**.
+
+### Embedding — storing related data *inside* the same document
+
+```ts
+// Example shape stored in MongoDB:
+{
+  name: "Mohd Arsalan",
+  address: { street: "Tarin Tikli", city: "Shahjahanpur" }   // address lives INSIDE the user document
+}
+```
+
+| | |
+|---|---|
+| **Advantages** | Fast data retrieval — one query gets everything, no joins needed. Simple for small, tightly-coupled data. |
+| **Disadvantages** | The document keeps growing in size as embedded data grows. Harder to update the embedded data independently (you're always rewriting part of the parent document). |
+
+### Referencing — storing related data in *separate* documents, linked by ID
+
+```ts
+// Two separate documents, linked by an ObjectId:
+{ _id: "user1", name: "Mohd Arsalan", addressId: "addr1" }
+{ _id: "addr1", street: "Tarin Tikli", city: "Shahjahanpur" }
+```
+
+| | |
+|---|---|
+| **Advantages** | Keeps individual documents small. Easy to update and manage large or frequently-changing related data independently. |
+| **Disadvantages** | Requires extra queries (or a `.populate()` "join") to pull the related data back together. |
+
+### The Three Relationship Types
+
+| Type | Meaning | Typical example |
+|---|---|---|
+| **One-to-One** | One document relates to exactly one other document | User ↔ Address |
+| **One-to-Many** | One document relates to many documents of another type | User ↔ Posts (one user writes many posts) |
+| **Many-to-Many** | Many documents relate to many documents of another type | Students ↔ Courses (many students take many courses) |
+
+### ⭐ When to use what — Embedding vs Referencing, and which relationship type
+
+This is the actual decision-making skill (and a common interview question), so here's the practical rule of thumb:
+
+- **Embed when:** the related data is small, bounded in size (won't keep growing forever), almost always read together with the parent, and rarely needs to be queried on its own.
+  - Example: **User ↔ Address** (One-to-One) — an address is small, tightly bound to one user, and you basically never need to query "all addresses" independently. **Embed it.**
+- **Reference when:** the related data is large, unbounded (could grow to thousands of records), needs to be queried/updated independently of the parent, or is **shared across multiple parents**.
+  - Example: **User ↔ Posts** (One-to-Many) — if a user could have thousands of posts, embedding would make the user document balloon in size. **Reference it** (store posts in their own collection with a `userId` field, or an array of post IDs).
+  - Example: **Students ↔ Courses** (Many-to-Many) — a course has many students and a student takes many courses; this data is inherently shared and needs independent querying from both sides. **Always reference** — usually via an array of ObjectIds on one (or both) sides, or a separate "join" collection, combined with `.populate()`.
+- **Rule of thumb in one line:** *small + always-read-together + not shared* → embed. *large + independently-queried + shared* → reference.
+
+### ⚠️ Correction — clarifying "Embedding" vs true "Referencing" code
+
+The example below is commonly mislabeled as a "reference" example, but the code actually demonstrates **embedding** — the full `Address` object is stored directly inside the `User` document, not linked by an ID. It's still a great example, just worth naming correctly:
+
+```ts
+// address.schema.ts
+import { Prop, Schema } from '@nestjs/mongoose';
+
+@Schema()
+export class Address {
+  @Prop()
+  street!: string;
+
+  @Prop()
+  city!: string;
+}
+```
+
+```ts
+// user.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+import { Address } from './address.schema';
+
+@Schema()
+export class User extends Document {
+  @Prop()
+  name!: string;
+
+  @Prop({ type: Address })       // <- this embeds the full Address object inside User
+  address!: Address;
+}
+
+export const UserSchema = SchemaFactory.createForClass(User);
+```
+
+```ts
+// user.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { UserController } from './user.controller';
+import { UserService } from './user.service';
+import { User, UserSchema } from './schemas/user.schema';
+
+@Module({
+  imports: [MongooseModule.forFeature([{ name: User.name, schema: UserSchema }])],
+  controllers: [UserController],
+  providers: [UserService],
+})
+export class UserModule {}
+```
+
+```ts
+// user.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { User } from './schemas/user.schema';
+
+@Injectable()
+export class UserService {
+  constructor(@InjectModel(User.name) private userModel: Model<User>) {}
+
+  async createUser(): Promise<User> {
+    const user = new this.userModel({
+      name: 'Mohd Arsalan',
+      address: { street: 'Tarin Tikli', city: 'Shahjahanpur' },   // embedded directly, no separate save() needed for address
+    });
+    return user.save();
+  }
+
+  async findAll(): Promise<User[]> {
+    return this.userModel.find().exec();
+  }
+}
+```
+
+```ts
+// user.controller.ts
+import { Controller, Get, Post } from '@nestjs/common';
+import { UserService } from './user.service';
+
+@Controller('user')
+export class UserController {
+  constructor(private readonly UserService: UserService) {}
+
+  @Get()
+  getUsers() { return this.UserService.findAll(); }
+
+  @Post()
+  create() { return this.UserService.createUser(); }
+}
+```
+
+**Execution Flow (embedding, `POST /user`):** Request arrives → `createUser()` builds a new `User` document, passing the `address` object directly as a nested field → `.save()` writes **one single document** to MongoDB, with the address data physically stored inside it → no second collection, no linking, no extra query needed to read the address back later — `findAll()` returns users with their addresses already attached.
+
+**What true Referencing would look like instead** (for contrast — e.g. if `Address` were its own collection):
+
+```ts
+// user.schema.ts — TRUE reference version
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document, Types } from 'mongoose';
+
+@Schema()
+export class User extends Document {
+  @Prop()
+  name!: string;
+
+  @Prop({ type: Types.ObjectId, ref: 'Address' })   // stores only the ID, and tells Mongoose which model it points to
+  address!: Types.ObjectId;
+}
+```
+
+```ts
+// to actually pull the linked address data back, you'd call .populate():
+async findAllWithAddress(): Promise<User[]> {
+  return this.userModel.find().populate('address').exec();
+  // .populate('address') runs a second lookup behind the scenes and swaps the raw ObjectId
+  // for the full Address document in the result — this is Mongoose's version of a SQL JOIN.
+}
+```
+
+**Execution Flow (true referencing, with `.populate()`):** `find()` first fetches `User` documents, each containing just an `address` **ObjectId** (not the full address) → because `.populate('address')` is chained on, Mongoose runs a **second query** behind the scenes against the `Address` collection, matching each stored ObjectId → it swaps the raw ID out for the full `Address` object in the final result → without `.populate()`, you'd just get the bare ObjectId and have to manually query for the address yourself.
+
+---
+
+## 22. Master Cheat-Sheet — full request pipeline order
 
 ```
 Incoming Request
