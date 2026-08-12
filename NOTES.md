@@ -2097,7 +2097,664 @@ async paginate(page: number, limit: number): Promise<Employee[]> {
 
 ---
 
-## 23. Master Cheat-Sheet — full request pipeline order
+---
+
+### QueryBuilder — for when `find()` options aren't enough
+
+The `find({ where: {...} })` style covers most day-to-day cases, but it has real limits: it can't do **aggregations** (`COUNT`, `AVG`, `GROUP BY`), can't cleanly express **joins across relations** with custom projections, and gets awkward when filters are **conditionally optional**. For all of that, TypeORM gives you `createQueryBuilder()` — a fluent, chainable API that builds real SQL for you, piece by piece, while still protecting you from SQL injection via parameter binding.
+
+#### Scenario A — "Show me each department, how many employees are in it, but only departments with more than 2 employees, sorted by headcount"
+
+**Why `find()` can't do this:** `find()` fetches rows from a single table and applies `WHERE`/`ORDER BY`/`LIMIT` — it has no concept of `GROUP BY`, aggregate functions like `COUNT()`, or a `HAVING` clause to filter on that aggregate. This requires a real SQL join + aggregation.
+
+**First, a proper relation is needed.** So far `department` was just a plain string column on `Employee`. To actually `JOIN`, we need a real relational link — a separate `Department` table, connected via TypeORM's `@OneToMany` / `@ManyToOne` decorators (the SQL-world equivalent of Mongoose referencing from Section 21, but enforced by the database itself via a foreign key):
+
+```ts
+// department.entity.ts
+import { Entity, PrimaryGeneratedColumn, Column, OneToMany } from 'typeorm';
+import { Employee } from './employees.entity';
+
+@Entity()
+export class Department {
+  @PrimaryGeneratedColumn()
+  id!: number;
+
+  @Column()
+  name!: string;
+
+  @OneToMany(() => Employee, (employee) => employee.department)   // "one Department has many Employees" — this side doesn't create a column, it's just the reverse-lookup
+  employees!: Employee[];
+}
+```
+
+```ts
+// employees.entity.ts — updated to use a real relation instead of a plain string column
+import { Entity, PrimaryGeneratedColumn, Column, ManyToOne } from 'typeorm';
+import { Department } from './department.entity';
+
+@Entity()
+export class Employee {
+  @PrimaryGeneratedColumn()
+  id!: number;
+
+  @Column()
+  name!: string;
+
+  @Column()
+  position!: string;
+
+  @ManyToOne(() => Department, (department) => department.employees)   // "many Employees belong to one Department" — THIS side creates the actual foreign key column
+  department!: Department;
+}
+```
+> **How to read this:** `@ManyToOne` goes on the "many" side (many employees → one department) and is what actually creates a `departmentId` foreign-key column in the `employee` table. `@OneToMany` goes on the "one" side and doesn't create a column at all — it just tells TypeORM "you can look up an array of employees from here," powered by that same foreign key from the other side.
+
+**The QueryBuilder query itself:**
+
+```ts
+// department.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { Department } from './department.entity';
+
+@Injectable()
+export class DepartmentService {
+  constructor(
+    @InjectRepository(Department) private departmentRepository: Repository<Department>,
+  ) {}
+
+  async getDepartmentHeadcounts() {
+    return this.departmentRepository
+      .createQueryBuilder('department')                       // start building a query, aliasing the Department table as "department"
+      .leftJoin('department.employees', 'employee')            // JOIN using the relation defined above, aliasing the joined Employee rows as "employee"
+      .select('department.name', 'departmentName')             // pick which column ends up in the result, and rename it
+      .addSelect('COUNT(employee.id)', 'employeeCount')        // add an aggregate column — COUNT() of matched employees per department
+      .groupBy('department.id')                                // required whenever you mix a plain column with an aggregate function
+      .having('COUNT(employee.id) > :min', { min: 2 })          // filter on the AGGREGATE result — this is what WHERE cannot do
+      .orderBy('"employeeCount"', 'DESC')                       // sort by the computed column
+      .getRawMany();                                            // returns plain objects (not full Department entities), since we selected custom/aggregate columns
+  }
+}
+```
+
+```ts
+// department.controller.ts
+import { Controller, Get } from '@nestjs/common';
+import { DepartmentService } from './department.service';
+
+@Controller('departments')
+export class DepartmentController {
+  constructor(private readonly departmentService: DepartmentService) {}
+
+  @Get('headcounts')
+  async getHeadcounts() {
+    return this.departmentService.getDepartmentHeadcounts();
+  }
+}
+```
+
+**Line-by-line, what SQL this actually becomes:**
+```sql
+SELECT department.name AS "departmentName", COUNT(employee.id) AS "employeeCount"
+FROM department department
+LEFT JOIN employee employee ON employee."departmentId" = department.id
+GROUP BY department.id
+HAVING COUNT(employee.id) > 2
+ORDER BY "employeeCount" DESC
+```
+Every chained method maps to exactly one clause of that SQL — that's the whole point of QueryBuilder: it's a **fluent, type-checked way to build SQL**, instead of concatenating raw strings yourself.
+
+> **`getRawMany()` vs `getMany()`:** Use `getMany()` when your query still maps cleanly onto full entity objects (e.g. plain filters/joins that return actual `Employee` rows). Use `getRawMany()` (as above) whenever you've selected custom or aggregated columns that don't correspond to a real entity shape — you get plain `{ departmentName, employeeCount }` objects back instead. (`getOne()`/`getRawOne()` are the single-result equivalents; `getManyAndCount()` returns both the rows and a total count in one call — handy for paginated list endpoints that also need to show "X results total".)
+
+**Execution Flow (`GET /departments/headcounts`):** Request arrives → `getDepartmentHeadcounts()` runs → QueryBuilder assembles the SQL shown above → Postgres executes the join + aggregation + `HAVING` filter + sort in a single round trip → the raw result rows (`{ departmentName, employeeCount }` pairs) are returned directly as JSON — no post-processing needed in JavaScript.
+
+---
+
+#### Scenario B — "Search employees where department, position, and a name search are all *optional* — only apply a filter if that param was actually sent"
+
+**Why this is awkward with `find()`:** you'd have to conditionally build up a `where` object piece by piece before passing it in, and combining that cleanly with `ILIKE`-style partial text search alongside exact-match filters gets messy fast. QueryBuilder handles this naturally because you can just **conditionally chain `.andWhere()` calls**.
+
+```ts
+// employees.service.ts (extended)
+async searchEmployees(filters: {
+  department?: string;
+  position?: string;
+  search?: string;
+}): Promise<Employee[]> {
+  const query = this.employeeRepository.createQueryBuilder('employee');
+
+  if (filters.department) {
+    query.andWhere('employee.department = :department', { department: filters.department });
+    // ":department" is a named parameter — TypeORM safely substitutes the real value in,
+    // which is what protects this from SQL injection (never string-concatenate user input directly into SQL).
+  }
+
+  if (filters.position) {
+    query.andWhere('employee.position = :position', { position: filters.position });
+  }
+
+  if (filters.search) {
+    query.andWhere('employee.name ILIKE :search', { search: `%${filters.search}%` });
+    // ILIKE = Postgres's case-INsensitive version of LIKE — good for user-facing search boxes.
+  }
+
+  return query.getMany();   // plain Employee entities come back here, since no custom/aggregate columns were selected
+}
+```
+
+```ts
+// employees.controller.ts (extended)
+import { Query } from '@nestjs/common';
+
+@Get('search')
+async search(
+  @Query('department') department?: string,
+  @Query('position') position?: string,
+  @Query('search') search?: string,
+) {
+  return this.employeeService.searchEmployees({ department, position, search });
+}
+```
+> `@Query()` pulls values out of the URL's **query string** (e.g. `?department=Engineering&search=ars`) — different from `@Param()`, which pulls values out of the URL **path** (`:id`). All three are optional here (`?` in the type), since the endpoint should work with zero, one, two, or all three filters applied.
+
+**Execution Flow (`GET /employees/search?department=Engineering&search=ars`):** Request arrives → `@Query()` extracts `department: "Engineering"`, `position: undefined`, `search: "ars"` → `searchEmployees()` runs → since `filters.department` and `filters.search` are truthy, **two** `.andWhere()` clauses get chained on (the `position` check is skipped since it's `undefined`) → the final SQL is effectively `SELECT * FROM employee WHERE department = 'Engineering' AND name ILIKE '%ars%'` → matching rows are returned as full `Employee` entities.
+
+---
+
+## 23. Authentication, Authorization & JWT
+
+### Authentication vs Authorization — the two words everyone mixes up
+
+These sound similar but answer completely different questions:
+
+| | **Authentication** | **Authorization** |
+|---|---|---|
+| **Question it answers** | "Who are you?" | "What are you *allowed* to do?" |
+| **What it checks** | Verifies your identity — are you really who you claim to be? | Checks your permissions — given that we know who you are, can you access *this specific thing*? |
+| **Real-world example** | Logging into Gmail with your email + password | Once logged in, whether you're allowed to view/edit a specific shared document |
+| **Happens** | First — you must be authenticated before authorization can mean anything | Second — always happens *after* authentication has confirmed identity |
+
+> This is the exact same authentication-vs-authorization split covered back in Section 13–14 (`AuthGuard` = authentication, `RolesGuard`/RBAC = authorization) — JWT is simply the **mechanism** commonly used to carry authenticated identity around.
+
+### What is JWT (JSON Web Token)?
+
+A **JWT** is a compact, URL-safe token used to securely transmit information — most commonly, "this user is authenticated, and here's who they are" — between a client and a server, in a way the server can cryptographically trust without needing to look anything up in a database on every single request.
+
+### How does it actually work?
+
+A JWT is just a string made of **three parts joined by dots**: `header.payload.signature`
+
+1. **Header** — a small JSON object saying which algorithm was used to sign the token (e.g. `HS256`) and that it's a JWT. Base64url-encoded.
+2. **Payload** — a JSON object holding the actual **claims**: data about the user, e.g. `{ sub: "user123", email: "a@b.com", iat: 1699999999, exp: 1700003599 }` (`sub` = subject/user id, `iat` = issued-at, `exp` = expiry). Also just base64url-encoded — **not encrypted**, so anyone can decode and read it. Never put secrets (passwords, etc.) in the payload.
+3. **Signature** — the header and payload are combined and run through a cryptographic hash (HMAC-SHA256 in the common case) using a **secret key that only the server knows**. This produces the signature.
+
+**The trust mechanism, step by step:**
+- When a user logs in successfully, the server creates a JWT and **signs it** with its secret key, then hands it to the client.
+- The client stores this token (e.g. in memory, localStorage, or a cookie) and sends it back on every subsequent request, usually in an `Authorization: Bearer <token>` header.
+- On each request, the server **re-computes** the signature from the received header+payload using its secret key, and compares it against the signature that's actually in the token.
+- If they match, the server knows two things for certain: **(1)** this token was genuinely issued by it (nobody could have forged the signature without the secret key), and **(2)** the payload hasn't been tampered with (any change to the payload would produce a different signature).
+- This is what makes JWT **stateless**: the server doesn't need to store any session data in a database to know "this request is from user X" — the proof travels inside the token itself.
+
+There are two common ways to use JWTs in a NestJS app, and both are shown below: **(A)** verifying a token that was issued by someone else (like Supabase's auth system), and **(B)** issuing and managing your own JWTs entirely yourself.
+
+---
+
+### Approach A — Verifying an externally-issued JWT (Supabase)
+
+Here, you're not handling signup/login yourself at all — a service like **Supabase** handles user accounts and issues JWTs on its own. Your NestJS app's only job is to **verify** that an incoming token is a genuine, unexpired Supabase-issued token.
+
+```bash
+npm install jsonwebtoken
+```
+
+Add Supabase's JWT secret to `.env` (found under the JWT Keys / "legacy" section of your Supabase project settings):
+```
+SUPABASE_JWT_SECRET=your-supabase-jwt-secret
+```
+
+```ts
+// supabase-auth.guard.ts
+import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+import { Observable } from 'rxjs';
+import * as jwt from 'jsonwebtoken';
+import { Request } from 'express';
+import { ConfigService } from '@nestjs/config';
+
+@Injectable()
+export class SupabaseAuthGuard implements CanActivate {
+  constructor(private configService: ConfigService) {}
+
+  canActivate(context: ExecutionContext): boolean | Promise<boolean> | Observable<boolean> {
+    const request = context.switchToHttp().getRequest<Request>();
+    const authHeader = request.headers['authorization'];
+
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      throw new UnauthorizedException('No token provided');
+    }
+
+    const token = authHeader.split(' ')[1];    // "Bearer <token>" -> just the token part
+    const jwtSecret = this.configService.get<string>('SUPABASE_JWT_SECRET');
+
+    if (!jwtSecret) {
+      throw new UnauthorizedException('JWT secret not found');
+    }
+
+    try {
+      const decoded = jwt.verify(token, jwtSecret);   // throws if the signature is invalid or the token has expired
+      request['user'] = decoded;                       // attach the decoded payload onto the request, so later handlers can read req.user
+      return true;
+    } catch (error) {
+      throw new UnauthorizedException('Invalid token');
+    }
+  }
+}
+```
+
+```ts
+// employees.controller.ts (protecting a route with it)
+import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import { EmployeesService } from './employees.service';
+import { Employee } from './employees.entity';
+import { SupabaseAuthGuard } from 'src/auth/supabase-auth/supabase-auth.guard';
+
+@Controller('employees')
+export class EmployeesController {
+  constructor(private readonly employeeService: EmployeesService) {}
+
+  @Post()
+  async createEmployee(@Body() body: Partial<Employee>): Promise<Employee> {
+    return this.employeeService.create(body);
+  }
+
+  @UseGuards(SupabaseAuthGuard)    // only requests with a valid Supabase JWT reach this
+  @Get()
+  async findAll(): Promise<Employee[]> {
+    return this.employeeService.get();
+  }
+}
+```
+
+**Execution Flow (`GET /employees` with a valid Supabase session token):** Request arrives with `Authorization: Bearer <token>` → `SupabaseAuthGuard.canActivate()` runs before the handler → extracts the raw token string → `jwt.verify()` recomputes the signature using `SUPABASE_JWT_SECRET` and checks it matches, and that the token hasn't expired → on success, the decoded payload (user info) is attached to `request['user']` and the guard returns `true` → the request proceeds to `findAll()` → if verification fails for any reason (bad signature, expired, malformed), `UnauthorizedException` is thrown and the handler never runs.
+
+---
+
+### Approach B — Issuing and managing your own JWTs (Passport + MongoDB)
+
+Here, your NestJS app owns the whole authentication flow: storing users (hashed passwords) in your own database, verifying credentials on login, and **issuing** its own signed JWTs — using **Passport.js**, a popular authentication middleware, via Nest's official wrapper.
+
+```bash
+npm install @nestjs/jwt passport-jwt @nestjs/passport passport @nestjs/config @nestjs/mongoose bcrypt mongoose @types/bcrypt
+```
+> ⚠️ **Package name correction:** it's **`@nestjs/jwt`**, not `@nestjs/jsonwebtoken` — that package name doesn't exist. `@nestjs/jwt` is Nest's official wrapper around JWT signing/verification, and it's what actually gets imported later in `auth.module.ts` and `auth.service.ts` below.
+
+**User schema (Mongoose, same pattern as Section 20):**
+```ts
+// user.schema.ts
+import { Document } from 'mongoose';
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+
+@Schema({ timestamps: true })
+export class User {
+  @Prop({ required: true, unique: true })   // unique: true prevents two accounts sharing the same email at the database level
+  email!: string;
+
+  @Prop({ required: true })
+  password!: string;                        // stores the HASHED password — never the plain-text password
+}
+
+export type UserDocument = User & Document;
+export const UserSchema = SchemaFactory.createForClass(User);
+```
+
+**The strategy — how Passport actually checks incoming tokens:**
+```ts
+// jwt.strategy.ts
+import { PassportStrategy } from '@nestjs/passport';
+import { ExtractJwt, Strategy } from 'passport-jwt';
+import { Injectable } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+
+@Injectable()
+export class JwtStrategy extends PassportStrategy(Strategy) {
+  constructor(configService: ConfigService) {
+    super({
+      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),   // tells Passport WHERE to find the token: the "Authorization: Bearer <token>" header
+      secretOrKey: configService.get<string>('JWT_SECRET') ?? '', // the secret used to verify the token's signature
+    });
+  }
+
+  async validate(payload: any) {
+    // Passport calls this automatically ONLY after it has already verified the token's
+    // signature and expiry are valid — this method just decides what shape to attach to `request.user`.
+    return { userId: payload.sub, email: payload.email };
+  }
+}
+```
+> This `JwtStrategy` class is Passport's version of the manual `jwt.verify()` call from Approach A — same underlying idea (verify the signature, trust the payload), just wired through Passport's plugin system instead of doing it by hand in a guard.
+
+**The service — signup, login, and issuing tokens:**
+```ts
+// auth.service.ts
+import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { JwtService } from '@nestjs/jwt';
+import * as bcrypt from 'bcrypt';           // NOTE: `import * as bcrypt` (not a default import) — matches how bcrypt's CommonJS module is typically consumed in a Nest/TS project
+import { User, UserDocument } from './user.schema';
+
+@Injectable()
+export class AuthService {
+  constructor(
+    @InjectModel(User.name) private userModel: Model<UserDocument>,
+    private jwtService: JwtService,
+  ) {}
+
+  async signup(email: string, password: string) {
+    const hash = await bcrypt.hash(password, 10);    // NEVER store plain-text passwords — 10 is the "salt rounds", a cost factor that makes brute-forcing slower
+    const user = new this.userModel({ email, password: hash });
+    return user.save();
+  }
+
+  async login(email: string, password: string) {
+    const user = await this.userModel.findOne({ email });
+    if (!user) {
+      throw new UnauthorizedException('Invalid credentials');   // don't say "email not found" specifically — that leaks which emails are registered
+    }
+
+    const isMatch = await bcrypt.compare(password, user.password);
+    // ⚠️ MUST be awaited — bcrypt.compare() returns a Promise. Without `await` (as in the raw draft),
+    // `isMatch` would be the Promise OBJECT itself, which is always truthy — meaning `if (!isMatch)`
+    // would basically NEVER trigger, letting ANY password through as if it matched. This is a serious
+    // security bug that's easy to introduce by simply forgetting one keyword.
+
+    if (!isMatch) {
+      throw new UnauthorizedException('Invalid credentials');
+      // Also note: returning `null` here (as in the raw draft) isn't right either — Nest would send
+      // that back as a 200 OK with a `null` body, which looks like a "successful" response to the
+      // client. Throwing UnauthorizedException correctly sends a 401 status instead.
+    }
+
+    const payload = { email: user.email, sub: user._id };
+    return {
+      accessToken: this.jwtService.sign(payload),   // THIS is where a fresh JWT is actually created and signed
+    };
+  }
+}
+```
+
+**The controller — signup/login endpoints, plus a protected route:**
+```ts
+// auth.controller.ts
+import { Body, Controller, Get, Post, Request, UseGuards } from '@nestjs/common';
+import { AuthGuard } from '@nestjs/passport';
+import { AuthService } from './auth.service';
+
+@Controller('auth')
+export class AuthController {
+  constructor(private authService: AuthService) {}
+
+  @Post('signup')                                  // ⚠️ needs its OWN path — see the routing bug explained below
+  signup(@Body() body: { email: string; password: string }) {
+    return this.authService.signup(body.email, body.password);
+  }
+
+  @Post('login')                                   // ⚠️ needs its OWN path too
+  login(@Body() body: { email: string; password: string }) {
+    return this.authService.login(body.email, body.password);
+  }
+
+  @UseGuards(AuthGuard('jwt'))    // 'jwt' tells Passport to use the JwtStrategy registered above
+  @Get('profile')
+  getProfile(@Request() req) {
+    return req.user;              // this is exactly whatever JwtStrategy.validate() returned
+  }
+}
+```
+
+> **⭐ Routing bug fix — "why can't `signup` and `login` both be `@Post()` with no path?"** In the raw draft, both methods were decorated as plain `@Post()` with no path argument — which means **both** would map to the exact same route, `POST /auth`. Nest can't have two different handlers answering the same method+path combination; this either fails at startup or silently means only one of them is ever actually reachable. The fix is simply giving each its own sub-path: `@Post('signup')` and `@Post('login')`, so they become `POST /auth/signup` and `POST /auth/login` — two distinct, unambiguous routes.
+
+**Wiring it all together in the module:**
+```ts
+// auth.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { JwtModule } from '@nestjs/jwt';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { AuthController } from './auth.controller';
+import { AuthService } from './auth.service';
+import { User, UserSchema } from './user.schema';
+import { JwtStrategy } from './jwt.strategy';
+
+@Module({
+  imports: [
+    MongooseModule.forFeature([{ name: User.name, schema: UserSchema }]),
+    JwtModule.registerAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        secret: config.get<string>('JWT_SECRET'),   // pulled from .env, used to SIGN new tokens (and JwtStrategy uses the same secret to VERIFY them)
+        signOptions: { expiresIn: '1h' },            // every issued token automatically expires after 1 hour
+      }),
+    }),
+  ],
+  controllers: [AuthController],
+  providers: [AuthService, JwtStrategy],   // JwtStrategy must be registered as a provider so Passport can pick it up
+})
+export class AuthModule {}
+```
+
+```ts
+// app.module.ts — final wiring
+import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { MongooseModule } from '@nestjs/mongoose';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+import { AuthModule } from './auth/auth.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    MongooseModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: async (configService: ConfigService) => ({
+        uri: configService.get<string>('MONGO_URI'),
+      }),
+    }),
+    AuthModule,
+  ],
+  controllers: [AppController],
+  providers: [AppService],
+})
+export class AppModule {}
+```
+
+**Execution Flow (`POST /auth/signup` with `{ email, password }`):** Request arrives → `signup()` calls `authService.signup()` → `bcrypt.hash(password, 10)` turns the plain password into an irreversible hash → a new `User` document is created with the email + hashed password and saved to MongoDB → the saved user is returned (ideally you'd strip the password field before returning it in a production app).
+
+**Execution Flow (`POST /auth/login` with correct credentials):** Request arrives → `login()` looks up the user by email → `bcrypt.compare()` checks the submitted password against the stored hash (properly `await`-ed) → on a match, a `payload` containing `email` and `sub` (the user's Mongo `_id`) is built → `jwtService.sign(payload)` signs a brand-new JWT using the app's `JWT_SECRET`, valid for 1 hour → that token is returned to the client as `{ accessToken }`.
+
+**Execution Flow (`GET /auth/profile` with `Authorization: Bearer <accessToken>`):** Request arrives → `@UseGuards(AuthGuard('jwt'))` triggers Passport's JWT strategy → Passport extracts the token from the header, verifies its signature and expiry using `JWT_SECRET` → if valid, it calls `JwtStrategy.validate(payload)`, whose return value becomes `req.user` → `getProfile()` simply returns that `req.user` object back to the client.
+
+### Approach A vs Approach B — when to use which
+
+| | **A: Verify externally-issued (Supabase)** | **B: Issue your own (Passport + Mongo)** |
+|---|---|---|
+| Who manages user accounts/passwords | Supabase | Your own app/database |
+| Where JWTs are created | Supabase's auth service | Your `AuthService` via `jwtService.sign()` |
+| Your app's responsibility | Just verify the signature is genuine | Full lifecycle: hashing, storing, verifying credentials, issuing, and later verifying tokens |
+| Good for | Getting auth up quickly without building it yourself; offloading user management | Full control over the auth flow, custom user models, no third-party dependency for auth |
+
+---
+
+## 24. GraphQL in NestJS
+
+### What is GraphQL?
+
+**GraphQL** is a modern approach to building APIs, developed by **Facebook** and open-sourced in **2015**. It's an alternative to REST (everything from Section 9 onward) — same underlying goal (client and server talking to each other), fundamentally different shape.
+
+### The core problem GraphQL solves
+
+With a typical REST API, the **server** decides exactly what data comes back from each endpoint. This causes two common, opposite problems:
+
+- **Over-fetching:** the endpoint returns *more* fields than the client actually needs. E.g. `GET /employees/5` might return `{ id, name, position, department, salary, address, hireDate, manager, ... }`, when a mobile screen only wanted to display the employee's `name`. All that extra data was fetched and sent over the network for nothing.
+- **Under-fetching:** the endpoint doesn't return *enough*, forcing the client to make several follow-up requests to stitch together what it actually needed. E.g. getting an employee's name (`GET /employees/5`) and then needing a *second* request (`GET /departments/3`) just to also show their department's name.
+
+**GraphQL's fix:** instead of the server deciding the response shape, the **client specifies exactly which fields it wants**, in the request itself, and the server returns *exactly* that — no more, no less. This directly eliminates both over-fetching and under-fetching in one move.
+
+### Single endpoint, not many
+
+A REST API typically has many URLs (`/employees`, `/employees/5`, `/departments`, `/departments/3`, ...). GraphQL, by contrast, exposes **just one endpoint** (conventionally `/graphql`). Every request — whether it's asking for employees, departments, or anything else — goes to that same URL; what data comes back is entirely determined by the **query** the client sends in the request body, not by which URL was hit.
+
+### REST vs GraphQL — the practical comparison
+
+| | **REST** | **GraphQL** |
+|---|---|---|
+| Endpoints | Many (one per resource/action) | One single endpoint |
+| Response shape | Fixed by the server, per endpoint | Chosen by the client, per request |
+| Over/under-fetching | Common problem | Solved by design |
+| Caching | Simple — HTTP caching works naturally per-URL | Harder — a single endpoint makes typical HTTP/URL-based caching much less useful, needs custom caching strategies |
+| Learning curve / tooling | Simple, ubiquitous, huge tooling ecosystem | Steeper learning curve; needs its own schema, resolvers, and often a dedicated client library (e.g. Apollo) |
+| File uploads / simple actions | Very natural (`POST` a file) | Awkward — not designed for this out of the box, needs extensions |
+| Best fit | Simple CRUD apps, public APIs, when caching matters a lot | Apps with complex, nested, client-varying data needs (e.g. many different frontend clients — web, mobile — each wanting different slices of the same data) |
+
+**GraphQL's disadvantages, specifically:**
+- More complex to set up and reason about than REST for simple use cases — often overkill for a small CRUD app.
+- Harder to cache at the HTTP level, since everything goes through one endpoint with `POST` requests (caching typically relies on GET + distinct URLs).
+- Every possible query shape has to be defined and secured on the server (a poorly-secured GraphQL API can let a client ask for deeply nested, expensive queries — this needs deliberate query complexity/depth limiting).
+- Error handling is different — GraphQL typically returns `200 OK` even for errors, with error details inside the response body, which trips up tooling built around standard HTTP status codes.
+
+### A CRUD example — GraphQL in NestJS (code-first approach)
+
+Nest supports building a GraphQL API using TypeScript classes and decorators (the "code-first" approach), which will feel familiar coming from Controllers/Entities.
+
+```bash
+npm install @nestjs/graphql @nestjs/apollo @apollo/server graphql
+```
+
+**Setting up the GraphQL module (root):**
+```ts
+// app.module.ts
+import { Module } from '@nestjs/common';
+import { GraphQLModule } from '@nestjs/graphql';
+import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+import { EmployeeModule } from './employee/employee.module';
+
+@Module({
+  imports: [
+    GraphQLModule.forRoot<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      autoSchemaFile: true,   // Nest auto-generates the GraphQL schema file from your decorated classes below — no need to hand-write schema syntax
+    }),
+    EmployeeModule,
+  ],
+})
+export class AppModule {}
+```
+
+**The "type" — GraphQL's equivalent of an Entity/DTO, describing the shape clients can query:**
+```ts
+// employee.type.ts
+import { ObjectType, Field, Int } from '@nestjs/graphql';
+
+@ObjectType()                    // marks this class as a GraphQL type clients can query fields from
+export class EmployeeType {
+  @Field(() => Int)
+  id!: number;
+
+  @Field()
+  name!: string;
+
+  @Field()
+  position!: string;
+}
+```
+
+**The Resolver — GraphQL's equivalent of a Controller:**
+```ts
+// employee.resolver.ts
+import { Resolver, Query, Mutation, Args, Int } from '@nestjs/graphql';
+import { EmployeeType } from './employee.type';
+import { EmployeeService } from './employee.service';
+
+@Resolver(() => EmployeeType)
+export class EmployeeResolver {
+  constructor(private readonly employeeService: EmployeeService) {}
+
+  @Query(() => [EmployeeType])                       // a Query = GraphQL's version of GET (read-only)
+  employees() {
+    return this.employeeService.findAll();
+  }
+
+  @Query(() => EmployeeType, { nullable: true })
+  employee(@Args('id', { type: () => Int }) id: number) {
+    return this.employeeService.findOne(id);
+  }
+
+  @Mutation(() => EmployeeType)                       // a Mutation = GraphQL's version of POST/PUT/PATCH/DELETE (anything that changes data)
+  createEmployee(
+    @Args('name') name: string,
+    @Args('position') position: string,
+  ) {
+    return this.employeeService.create({ name, position });
+  }
+
+  @Mutation(() => EmployeeType)
+  updateEmployee(
+    @Args('id', { type: () => Int }) id: number,
+    @Args('name', { nullable: true }) name?: string,
+    @Args('position', { nullable: true }) position?: string,
+  ) {
+    return this.employeeService.update(id, { name, position });
+  }
+
+  @Mutation(() => Boolean)
+  removeEmployee(@Args('id', { type: () => Int }) id: number) {
+    return this.employeeService.remove(id);
+  }
+}
+```
+> **`@Query()` vs `@Mutation()`** is the core CRUD split in GraphQL: **Query = Read** (safe, doesn't change data), **Mutation = Create/Update/Delete** (anything that changes state). This mirrors REST's GET vs POST/PUT/PATCH/DELETE split, just expressed differently — one endpoint, but the *operation type* inside the request body tells the server whether this is a read or a write.
+
+```ts
+// employee.module.ts
+import { Module } from '@nestjs/common';
+import { EmployeeResolver } from './employee.resolver';
+import { EmployeeService } from './employee.service';
+
+@Module({
+  providers: [EmployeeResolver, EmployeeService],   // Resolvers are registered as providers, same slot Controllers occupy in a REST module
+})
+export class EmployeeModule {}
+```
+
+**What the client actually sends** (this is the whole point — the client picks the shape):
+```graphql
+# A query asking for ONLY id and name — no position, no anything else — solving over-fetching directly
+query {
+  employees {
+    id
+    name
+  }
+}
+```
+```graphql
+# A mutation to create a new employee
+mutation {
+  createEmployee(name: "Arsalan", position: "Backend Developer") {
+    id
+    name
+    position
+  }
+}
+```
+
+**Execution Flow (the `employees { id name }` query above):** Client sends a single `POST /graphql` request with that query text in the body → Nest's GraphQL layer parses the query and matches `employees` to the `EmployeeResolver.employees()` method → the resolver calls `employeeService.findAll()`, which (just like any REST service) fetches the full list of employees from the database (with every field: `id`, `name`, `position`) → **before** sending the response, GraphQL filters the result down to *only* the fields the client actually asked for (`id` and `name`) → the client receives exactly that shape, nothing more — `position` was never included in the response payload at all, even though the resolver internally fetched it.
+
+---
+
+## 25. Master Cheat-Sheet — full request pipeline order
 
 ```
 Incoming Request
