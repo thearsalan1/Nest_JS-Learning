@@ -1255,6 +1255,462 @@ async findAllWithAddress(): Promise<User[]> {
 
 **Execution Flow (true referencing, with `.populate()`):** `find()` first fetches `User` documents, each containing just an `address` **ObjectId** (not the full address) → because `.populate('address')` is chained on, Mongoose runs a **second query** behind the scenes against the `Address` collection, matching each stored ObjectId → it swaps the raw ID out for the full `Address` object in the final result → without `.populate()`, you'd just get the bare ObjectId and have to manually query for the address yourself.
 
+### Worked Example — One-to-One via Referencing (Employee ↔ Profile)
+
+```ts
+// profile.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+
+@Schema()
+export class Profile extends Document {
+  @Prop()
+  age!: number;
+
+  @Prop()
+  qualification!: string;
+}
+
+export const ProfileSchema = SchemaFactory.createForClass(Profile);
+```
+
+```ts
+// employee.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document, Schema as MongooseSchema } from 'mongoose';
+import { Profile } from './profile.schema';
+
+@Schema()
+export class Employee extends Document {
+  @Prop()
+  name!: string;                         // note: use lowercase `string` (the TS primitive type), not `String` (the JS wrapper object) — both compile, but `string` is the correct TypeScript convention
+
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'Profile' })   // stores only Profile's _id, tagged as pointing to the 'Profile' model
+  profile!: Profile;
+}
+
+export const employeeSchema = SchemaFactory.createForClass(Employee);
+```
+> `Schema.Types.ObjectId` (aliased here as `MongooseSchema` to avoid clashing with Nest's own `@Schema()` decorator) is the correct way to declare "this field holds an ObjectId" *inside a schema definition* — different from `mongoose.Types.ObjectId`, which is used to actually *construct* an ObjectId value elsewhere in your code.
+
+```ts
+// employee.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { EmployeeService } from './employee.service';
+import { EmployeeController } from './employee.controller';
+import { Employee, employeeSchema } from './schema/employee.schema';
+import { Profile, ProfileSchema } from './schema/profile.schema';
+
+@Module({
+  imports: [
+    MongooseModule.forFeature([
+      { name: Employee.name, schema: employeeSchema },
+      { name: Profile.name, schema: ProfileSchema },   // BOTH models need registering — Employee references Profile, so Profile's model must exist in this module too
+    ]),
+  ],
+  providers: [EmployeeService],
+  controllers: [EmployeeController],
+})
+export class EmployeeModule {}
+```
+
+```ts
+// employee.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { Employee } from './schema/employee.schema';
+import { Profile } from './schema/profile.schema';
+
+@Injectable()
+export class EmployeeService {
+  constructor(
+    @InjectModel(Employee.name) private readonly employeeModel: Model<Employee>,
+    @InjectModel(Profile.name) private readonly profileModel: Model<Profile>,
+  ) {}
+
+  async createEmployee(): Promise<Employee> {
+    const profile = await new this.profileModel({
+      age: 20,
+      qualification: 'Bachelors',
+    }).save();                                      // save the Profile FIRST, so we get its generated _id back
+
+    const employee = new this.employeeModel({        // NOTE: no `await` here — `new this.employeeModel(...)` builds the
+      name: 'Arsalan',                                // document instance in memory synchronously; it's NOT a promise,
+      profile: profile._id,                           // so `await`-ing it (as the raw draft did) is misleading, even
+    });                                                // though it doesn't break anything.
+
+    return employee.save();                          // THIS is the actual database write — always call .save() to persist
+  }
+
+  async findAll(): Promise<Employee[]> {
+    return this.employeeModel.find().populate('profile').exec();
+    // ⚠️ .populate() takes the SCHEMA FIELD NAME, not the model name.
+    // The field on Employee is `profile` (lowercase), so it must be .populate('profile') — NOT .populate('Profile').
+    // Passing the wrong name silently does nothing: you'd just get the raw ObjectId back, un-populated.
+  }
+}
+```
+
+```ts
+// employee.controller.ts
+import { Controller, Get, Post } from '@nestjs/common';
+import { EmployeeService } from './employee.service';
+
+@Controller('employee')
+export class EmployeeController {
+  constructor(private readonly employeeService: EmployeeService) {}
+
+  @Post()
+  createEmployee() { return this.employeeService.createEmployee(); }
+
+  @Get()
+  getEmp() { return this.employeeService.findAll(); }
+}
+```
+
+**Execution Flow (`POST /employee`):** Request arrives → `createEmployee()` runs → **first** a `Profile` document is created and saved (MongoDB assigns it an `_id`) → **then** an `Employee` document is built, storing only that `profile._id` (not the whole profile object) → `.save()` writes the Employee document → response returns the saved Employee, with `profile` currently shown as just a raw ObjectId (since no `.populate()` was used here).
+
+**Execution Flow (`GET /employee`):** `findAll()` runs `find().populate('profile')` → Mongoose first fetches all Employee documents → for each one, it takes the stored `profile` ObjectId, runs a second query against the `Profile` collection, and swaps the ObjectId out for the full `Profile` object → the final JSON response shows each employee with their complete profile data nested in, not just an ID.
+
+---
+
+### Worked Example — One-to-Many via Embedding (Product ↔ Tags)
+
+Use embedding here because tags are small, simple, always read together with the product, and not independently queried or shared across products.
+
+```ts
+// tag.schema.ts
+import { Prop, Schema } from '@nestjs/mongoose';
+
+@Schema()
+export class Tag {
+  @Prop()
+  name!: string;
+}
+```
+
+```ts
+// product.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+import { Tag } from './tag.schema';
+
+@Schema()
+export class Product extends Document {
+  @Prop()
+  title!: string;
+
+  @Prop({ type: [Tag] })      // an ARRAY of embedded Tag sub-documents, stored directly inside Product
+  tags!: Tag[];
+}
+
+export const ProductSchema = SchemaFactory.createForClass(Product);
+```
+
+```ts
+// product.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { ProductService } from './product.service';
+import { ProductController } from './product.controller';
+import { Product, ProductSchema } from './schema/product.schema';
+
+@Module({
+  imports: [MongooseModule.forFeature([{ name: Product.name, schema: ProductSchema }])],
+  providers: [ProductService],
+  controllers: [ProductController],
+})
+export class ProductModule {}
+```
+
+```ts
+// product.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { Product } from './schema/product.schema';
+
+@Injectable()
+export class ProductService {
+  constructor(@InjectModel(Product.name) private readonly productModel: Model<Product>) {}
+
+  async createProduct(): Promise<Product> {
+    const product = new this.productModel({
+      title: 'Laptop',
+      tags: [{ name: 'Lenovo' }, { name: 'Mobile' }, { name: 'Laptop' }, { name: 'price' }],
+      // all four tags are embedded directly — no separate save(), no separate collection at all
+    });
+    return product.save();
+  }
+
+  async getAllProducts(): Promise<Product[]> {
+    return this.productModel.find().exec();   // no .populate() needed — the tags are already physically inside each product
+  }
+}
+```
+
+```ts
+// product.controller.ts
+import { Controller, Get, Post } from '@nestjs/common';
+import { ProductService } from './product.service';
+
+@Controller('product')
+export class ProductController {
+  constructor(private readonly productService: ProductService) {}
+
+  @Post()
+  async create() { return this.productService.createProduct(); }
+
+  @Get()
+  async getProducts() { return this.productService.getAllProducts(); }
+}
+```
+
+**Execution Flow (`POST /product`):** Request arrives → `createProduct()` builds one `Product` document containing a `tags` array of plain sub-objects → `.save()` writes it as a **single** document — the tags never exist as their own collection or documents → `getAllProducts()` later just does a plain `find()`, and every product already comes back with its tags attached, no extra query required.
+
+---
+
+### Worked Example — One-to-Many via Referencing (Library ↔ Books)
+
+Use referencing here because a library could hold **many** books, books might need to be queried/updated independently (e.g. "find this book across all libraries"), and the collection could grow large and unbounded.
+
+```ts
+// book.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+
+@Schema()
+export class Book extends Document {
+  @Prop()
+  title!: string;
+
+  @Prop()
+  author!: string;
+}
+
+export const bookSchema = SchemaFactory.createForClass(Book);
+```
+
+```ts
+// library.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document, Types } from 'mongoose';
+
+@Schema()
+export class Library extends Document {
+  @Prop()
+  name!: string;
+
+  @Prop({ type: [{ type: Types.ObjectId, ref: 'Book' }] })   // an ARRAY of ObjectIds, each pointing to a Book document
+  books!: Types.ObjectId[];
+}
+
+export const LibrarySchema = SchemaFactory.createForClass(Library);
+```
+
+```ts
+// library.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { LiberaryService } from './liberary.service';
+import { LiberaryController } from './liberary.controller';
+import { Library, LibrarySchema } from './schema/liberary.schema';
+import { Book, bookSchema } from './schema/book.schema';
+
+@Module({
+  imports: [
+    MongooseModule.forFeature([
+      { name: Library.name, schema: LibrarySchema },
+      { name: Book.name, schema: bookSchema },   // Book must be registered here too, since Library references it
+    ]),
+  ],
+  providers: [LiberaryService],
+  controllers: [LiberaryController],
+})
+export class LiberaryModule {}
+```
+
+```ts
+// liberary.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { Book } from './schema/book.schema';
+import { Library } from './schema/liberary.schema';
+
+@Injectable()
+export class LiberaryService {
+  constructor(
+    @InjectModel(Book.name) private bookModel: Model<Book>,
+    @InjectModel(Library.name) private libraryModel: Model<Library>,
+  ) {}
+
+  async createLibrary(): Promise<Library> {
+    const book1 = await this.bookModel.create({ title: 'Js', author: 'Mohd Arsalan' });
+    const book2 = await this.bookModel.create({ title: 'Css', author: 'Azka' });
+    // .create() is a shortcut that does `new Model(data).save()` in one step — same end result as the Employee example above.
+
+    const library = await this.libraryModel.create({
+      name: 'Central Library',
+      books: [book1._id, book2._id],     // store only the two books' ObjectIds
+    });
+    return library;   // .create() already saved it — no need to call .save() again (the raw draft's extra `.save()` here would actually error, since .create() resolves to a saved document, not something you re-save through a fresh service call chain)
+  }
+
+  async getLibraries(): Promise<Library[]> {
+    return this.libraryModel.find().populate('books').exec();
+    // ⚠️ Field name on Library is `books` (plural) — so it must be .populate('books'), NOT .populate('book').
+    // Using the wrong name here is a very easy typo to make and silently returns un-populated ObjectIds.
+  }
+}
+```
+
+```ts
+// liberary.controller.ts
+import { Controller, Get, Post } from '@nestjs/common';
+import { LiberaryService } from './liberary.service';
+
+@Controller('liberary')
+export class LiberaryController {
+  constructor(private readonly librarysService: LiberaryService) {}
+
+  @Post()
+  async create() { return this.librarysService.createLibrary(); }
+
+  @Get()
+  async getLibraries() { return this.librarysService.getLibraries(); }
+}
+```
+
+**Execution Flow (`POST /liberary`):** Request arrives → two `Book` documents are created and saved independently, each getting their own `_id` → a `Library` document is then created, storing just those two `_id`s in its `books` array → three separate documents now exist in two separate collections, linked only by ID.
+
+**Execution Flow (`GET /liberary`):** `find().populate('books')` → Mongoose fetches all `Library` documents (each with a `books` array of raw ObjectIds) → runs a second query against the `Book` collection for every ID in every library's array → replaces each ObjectId with the full `Book` document in the response.
+
+---
+
+### Worked Example — Many-to-Many via Referencing (Students ↔ Courses)
+
+**⭐ "Why don't we use embedding for Many-to-Many?"**
+
+Because in a true M2M relationship, **both sides have many of each other, and the data is shared across many parents** — embedding would force you to duplicate the same information over and over:
+- If you embedded each student's full data inside every course they're enrolled in, and also embedded each course's full data inside every student who takes it, then a single change (e.g. a course gets renamed) would mean hunting down and updating **every student document** that had that course embedded — a classic **update-anomaly** problem.
+- A popular course could have thousands of enrolled students. Embedding all of them directly inside the course document would make it balloon in size — and MongoDB documents have a hard **16MB size limit** per document, so this doesn't scale.
+- Referencing keeps each document small and lets both sides be queried/updated independently, with `.populate()` doing the "join" only when you actually need the combined data.
+
+So Many-to-Many **always uses referencing** — typically an array of ObjectIds on one or both sides.
+
+```ts
+// course.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document } from 'mongoose';
+
+@Schema()
+export class Course extends Document {
+  @Prop()
+  title!: string;
+}
+
+export const CourseSchema = SchemaFactory.createForClass(Course);
+```
+
+```ts
+// student.schema.ts
+import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Document, Types } from 'mongoose';
+
+@Schema()
+export class Student extends Document {
+  @Prop()
+  name!: string;
+
+  @Prop({ type: [{ type: Types.ObjectId, ref: 'Course' }] })   // array of Course IDs this student is enrolled in
+  courses!: Types.ObjectId[];
+}
+
+export const StudentSchema = SchemaFactory.createForClass(Student);
+```
+
+```ts
+// student.module.ts
+import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { StudentService } from './student.service';
+import { StudentController } from './student.controller';
+import { Student, StudentSchema } from './schema/student.schema';
+import { Course, CourseSchema } from './schema/course.schema';
+
+@Module({
+  imports: [
+    MongooseModule.forFeature([
+      { name: Student.name, schema: StudentSchema },
+      { name: Course.name, schema: CourseSchema },
+    ]),
+  ],
+  providers: [StudentService],
+  controllers: [StudentController],
+})
+export class StudentModule {}
+```
+
+```ts
+// student.service.ts
+import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Model } from 'mongoose';
+import { Student } from './schema/student.schema';
+import { Course } from './schema/course.schema';
+
+@Injectable()
+export class StudentService {
+  constructor(
+    @InjectModel(Student.name) private studentModel: Model<Student>,
+    @InjectModel(Course.name) private courseModel: Model<Course>,
+  ) {}
+
+  async enrollStudent(): Promise<Student> {
+    const course1 = await this.courseModel.create({ title: 'DSA' });
+    const course2 = await this.courseModel.create({ title: 'NestJS' });
+
+    return this.studentModel.create({
+      name: 'Arsalan',
+      courses: [course1._id, course2._id],   // this one student links to two courses
+    });
+    // Note: the reverse link (Course -> Students) isn't automatically created just by doing this.
+    // If you also need "find all students in this course" without scanning every student,
+    // you'd add a matching `students: Types.ObjectId[]` array on the Course schema too,
+    // and push this student's _id onto it here as well — that's the "both sides" part of M2M referencing.
+
+  }
+
+  async getStudentsWithCourses(): Promise<Student[]> {
+    return this.studentModel.find().populate('courses').exec();
+  }
+}
+```
+
+```ts
+// student.controller.ts
+import { Controller, Get, Post } from '@nestjs/common';
+import { StudentService } from './student.service';
+
+@Controller('student-courses')
+export class StudentController {
+  constructor(private readonly studentService: StudentService) {}
+
+  @Post()
+  async enroll() { return this.studentService.enrollStudent(); }
+
+  @Get()
+  async getAll() { return this.studentService.getStudentsWithCourses(); }
+}
+```
+
+**Execution Flow (`POST /student-courses`):** Request arrives → two `Course` documents are created independently in the `Course` collection → a `Student` document is created, storing an array of both course `_id`s → three total documents, two collections, linked purely by ObjectId references on the student's side.
+
+**Execution Flow (`GET /student-courses`):** `find().populate('courses')` → fetches all `Student` documents (each holding a `courses` array of raw ObjectIds) → runs a second query against the `Course` collection to resolve every ID in every student's array → returns each student with their full list of enrolled `Course` objects nested in, instead of bare IDs.
+
 ---
 
 ## 22. Master Cheat-Sheet — full request pipeline order
